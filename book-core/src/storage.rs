@@ -1,10 +1,10 @@
 //! Local file import for packaged books (Epub, Mobi, Pdf).
 //!
-//! Books are copied into app storage and referenced via `Book::file_path`.
-//! There is no remote `download_url` — import always means a local file.
+//! Books are stored locally and referenced via `Book::file_path`.
+//! Local imports and remote EPUB downloads use the same storage directory.
 
 use crate::database::Database;
-use crate::models::{BaseBook, Book, BookFormat, Chapter, Novel};
+use crate::models::{BaseBook, Book, BookFormat, Chapter, Novel, Series, Volume};
 use crate::platform;
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -13,6 +13,42 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const LOCAL_SOURCE_ID: &str = "local";
+
+/// Download a remote EPUB into the normal local-book storage area.
+pub async fn download_novel_epub(source_id: &str, book_id: &str, url: &str) -> Result<PathBuf> {
+    // A read timeout rather than a total one: big files may take a while, but must keep moving.
+    let response = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()?
+        .get(url)
+        .header(
+            reqwest::header::ACCEPT,
+            "application/epub+zip,application/octet-stream",
+        )
+        .send()
+        .await
+        .with_context(|| format!("Failed to download EPUB from {url}"))?;
+    if !response.status().is_success() {
+        return Err(anyhow!("EPUB download returned HTTP {}", response.status()));
+    }
+
+    let bytes = response
+        .bytes()
+        .await
+        .context("Failed to read EPUB response")?;
+    if bytes.len() < 4 || &bytes[..2] != b"PK" {
+        return Err(anyhow!("Downloaded file is not a valid EPUB archive"));
+    }
+
+    let path = platform::get_books_dir().join(format!(
+        "{}-{}.epub",
+        safe_segment(source_id),
+        safe_segment(book_id)
+    ));
+    fs::write(&path, bytes).context("Failed to save downloaded EPUB")?;
+    Ok(path)
+}
 
 pub fn detect_format(path: &Path) -> Option<BookFormat> {
     match path.extension()?.to_str()?.to_lowercase().as_str() {
@@ -153,8 +189,35 @@ fn extract_epub_metadata(path: &Path) -> Result<(String, String)> {
     Ok((title, author))
 }
 
+fn extract_epub_series_metadata(path: &Path) -> (Option<String>, Option<i32>) {
+    let Ok(doc) = epub::doc::EpubDoc::new(path) else {
+        return (None, None);
+    };
+    let series = doc
+        .mdata("belongs-to-collection")
+        .map(|item| item.value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let number = doc
+        .mdata("group-position")
+        .and_then(|item| item.value.trim().parse::<i32>().ok())
+        .filter(|value| *value >= 0);
+    (series, number)
+}
+
+fn save_epub_cover(source_id: &str, book_id: &str, epub_path: &Path) -> Option<String> {
+    let (bytes, ext) = crate::epub_reader::extract_cover(epub_path)?;
+    // Non-empty URL-like token so get_cover_path can derive the cache filename.
+    let cover_url = format!("epub-cover.{ext}");
+    let cover_path = get_cover_path(source_id, book_id, &cover_url)?;
+    if let Some(parent) = cover_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&cover_path, bytes).ok()?;
+    Some(cover_url)
+}
+
 /// Copy a local file into app storage and register it in the database.
- pub async fn import_local_file(db: &Database, source_path: &Path) -> Result<Book> {
+pub async fn import_local_file(db: &Database, source_path: &Path) -> Result<Book> {
     if !source_path.is_file() {
         return Err(anyhow!("Path is not a file: {}", source_path.display()));
     }
@@ -171,13 +234,51 @@ fn extract_epub_metadata(path: &Path) -> Result<(String, String)> {
             .unwrap_or_else(|_| (book_id_from_path(source_path), String::new())),
         _ => (book_id_from_path(source_path), String::new()),
     };
+
+    let cover_url = match format {
+        BookFormat::Epub => save_epub_cover(LOCAL_SOURCE_ID, &id, &dest).unwrap_or_default(),
+        _ => String::new(),
+    };
+
+    let mut chapters = match format {
+        BookFormat::Epub => crate::epub_reader::list_chapters(&dest).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    let (series_title, volume_number) = if matches!(format, BookFormat::Epub) {
+        extract_epub_series_metadata(&dest)
+    } else {
+        (None, None)
+    };
+    for chapter in &mut chapters {
+        chapter.volume_id = id.clone();
+    }
+    let series_id = series_title
+        .as_deref()
+        .map(|name| format!("series-{}", safe_segment(name)));
+    if let (Some(series_id), Some(series_title)) = (series_id.as_deref(), series_title.as_deref()) {
+        db.save_series(&Series {
+            id: series_id.to_string(),
+            source_id: LOCAL_SOURCE_ID.to_string(),
+            title: series_title.to_string(),
+            author: author.clone(),
+            description: None,
+            cover_url: None,
+        })
+        .await?;
+    }
+
     let base: BaseBook = BaseBook {
-        id,
+        id: id.clone(),
         source_id: LOCAL_SOURCE_ID.to_string(),
-        title,
+        title: title.clone(),
         author,
-        cover_url: String::new(),
-        status: String::new(),
+        cover_url,
+        status: match format {
+            BookFormat::Epub => "EPUB".to_string(),
+            BookFormat::Pdf => "PDF".to_string(),
+            BookFormat::Mobi => "MOBI".to_string(),
+        },
         summary: String::new(),
         rating: 0.0,
         genres: Vec::new(),
@@ -189,7 +290,17 @@ fn extract_epub_metadata(path: &Path) -> Result<(String, String)> {
         base,
         format,
         file_path: Some(dest.to_string_lossy().into_owned()),
+        download_url: None,
         progress: 0.0,
+        volume: Volume {
+            id: id.clone(),
+            source_id: LOCAL_SOURCE_ID.to_string(),
+            series_id,
+            series_title,
+            title: title.clone(),
+            number: volume_number,
+        },
+        chapters,
     };
 
     db.save_book(&Book::Novel(book.clone())).await?;
@@ -197,37 +308,43 @@ fn extract_epub_metadata(path: &Path) -> Result<(String, String)> {
 }
 
 /// Resolve a script path based on several potential locations.
+///
+/// Canonical install location is the app data directory. Project-relative
+/// paths are only used as a development fallback.
 pub fn resolve_script_path(source_id: &str, script_path: &str) -> PathBuf {
     let path_buf = PathBuf::from(script_path);
     if path_buf.is_absolute() {
         return path_buf;
     }
-    
-    // 1. Try directly relative to CWD
-    if path_buf.exists() {
-        return path_buf;
-    }
 
-    // 2. Try sources/{source_id}/{script_path}
-    let sources_rel = PathBuf::from("sources").join(source_id).join(&path_buf);
-    if sources_rel.exists() {
-        return sources_rel;
-    }
+    let app_data = platform::get_app_data_dir();
 
-    // 3. Try app data directory
-    let app_data_path = platform::get_app_data_dir().join(&path_buf);
+    // 1. App data: script_path is usually "sources/<id>/index.js"
+    let app_data_path = app_data.join(&path_buf);
     if app_data_path.exists() {
         return app_data_path;
     }
-    let app_data_sources_path = platform::get_app_data_dir()
-        .join("sources")
-        .join(source_id)
-        .join(&path_buf);
+
+    // 2. App data: sources/<id>/<filename>
+    let file_name = path_buf
+        .file_name()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("index.js"));
+    let app_data_sources_path = platform::get_sources_dir().join(source_id).join(&file_name);
     if app_data_sources_path.exists() {
         return app_data_sources_path;
     }
 
-    // 4. Try traversing parents for both direct and sources/... variants
+    // 3. Dev fallback: CWD-relative
+    if path_buf.exists() {
+        return path_buf;
+    }
+    let sources_rel = PathBuf::from("sources").join(source_id).join(&file_name);
+    if sources_rel.exists() {
+        return sources_rel;
+    }
+
+    // 4. Dev fallback: walk parents for a repo checkout
     if let Ok(cwd) = std::env::current_dir() {
         let mut current = cwd.as_path();
         loop {
@@ -235,7 +352,7 @@ pub fn resolve_script_path(source_id: &str, script_path: &str) -> PathBuf {
             if candidate_direct.exists() {
                 return candidate_direct;
             }
-            let candidate_sources = current.join("sources").join(source_id).join(&path_buf);
+            let candidate_sources = current.join("sources").join(source_id).join(&file_name);
             if candidate_sources.exists() {
                 return candidate_sources;
             }
@@ -246,7 +363,7 @@ pub fn resolve_script_path(source_id: &str, script_path: &str) -> PathBuf {
         }
     }
 
-    // Fallback: Default to app data directory path
+    // Fallback: canonical app-data path (even if missing yet)
     app_data_path
 }
 
@@ -268,26 +385,35 @@ pub fn get_cover_path(source_id: &str, book_id: &str, cover_url: &str) -> Option
     } else {
         "jpg"
     };
-    let filename = format!("{}_{}.{}", safe_segment(source_id), safe_segment(book_id), ext);
+    let filename = format!(
+        "{}_{}.{}",
+        safe_segment(source_id),
+        safe_segment(book_id),
+        ext
+    );
     Some(platform::get_covers_dir().join(filename))
 }
 
 /// Download the cover image and save it to the covers cache directory if it's not already there.
-pub async fn download_cover_if_needed(source_id: &str, book_id: &str, cover_url: &str) -> Option<PathBuf> {
+pub async fn download_cover_if_needed(
+    source_id: &str,
+    book_id: &str,
+    cover_url: &str,
+) -> Option<PathBuf> {
     let cover_path = get_cover_path(source_id, book_id, cover_url)?;
     if cover_path.exists() {
         return Some(cover_path);
     }
-    
+
     // Download using reqwest
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
         .build()
         .ok()?;
-        
+
     let response = client.get(cover_url).send().await.ok()?;
     let bytes = response.bytes().await.ok()?;
-    
+
     if let Some(parent) = cover_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -311,7 +437,11 @@ pub fn webnovel_image_path(source_id: &str, book_id: &str, image_url: &str) -> P
         .join(format!("{hash}.{ext}"))
 }
 
-pub async fn download_image_if_needed(source_id: &str, book_id: &str, image_url: &str) -> Result<PathBuf, String> {
+pub async fn download_image_if_needed(
+    source_id: &str,
+    book_id: &str,
+    image_url: &str,
+) -> Result<PathBuf, String> {
     let local_path = webnovel_image_path(source_id, book_id, image_url);
     if local_path.exists() {
         return Ok(local_path);
@@ -321,15 +451,17 @@ pub async fn download_image_if_needed(source_id: &str, book_id: &str, image_url:
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
         .build()
         .map_err(|e| e.to_string())?;
-        
-    let response = client.get(image_url).send().await.map_err(|e| e.to_string())?;
+
+    let response = client
+        .get(image_url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-    
+
     if let Some(parent) = local_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     std::fs::write(&local_path, bytes).map_err(|e| e.to_string())?;
     Ok(local_path)
 }
-
-

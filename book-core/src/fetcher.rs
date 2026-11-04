@@ -1,9 +1,8 @@
 use crate::configurable_fetcher::ConfigurableFetcher;
 use crate::configurable_parser::ConfigurableParser;
 use crate::models::{
-    DynamicMode, FetchMethod, HomeSection, NativeTarget, ParseMethod,
-    ParsedBookDetails, ParsedChapter, ParsedChapterInfo, SearchResult,
-    SourceWithConfig,
+    ActionConfig, DynamicMode, FetchMethod, HomeSection, NativeTarget, ParseMethod,
+    ParsedBookDetails, ParsedChapter, ParsedChapterInfo, SearchResult, SourceWithConfig,
 };
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, USER_AGENT};
 
@@ -22,6 +21,33 @@ impl Default for Fetcher {
 }
 
 impl Fetcher {
+    /// For actions both fetched and parsed in JS, runs the script's one-step function
+    /// (e.g. `getBookDetails`) in a single pass. Returns `Ok(None)` when the action isn't
+    /// all-JS or the script doesn't define it, so the caller uses `fetchX` + `parseX`.
+    async fn try_combined<T, F>(
+        source: &SourceWithConfig,
+        action: &ActionConfig,
+        function_name: &'static str,
+        call_op: F,
+    ) -> Result<Option<T>, String>
+    where
+        T: serde::de::DeserializeOwned + Send + 'static,
+        F: for<'js> FnOnce(rquickjs::Function<'js>) -> rquickjs::Result<rquickjs::Value<'js>>
+            + Send
+            + 'static,
+    {
+        if !matches!(
+            (&action.fetch, &action.parse),
+            (FetchMethod::Js, ParseMethod::Js)
+        ) {
+            return Ok(None);
+        }
+        ConfigurableFetcher::new(source.source.id.clone(), source.config.clone())
+            .call_combined(function_name, call_op)
+            .await
+            .map_err(|e| format!("{function_name} failed for '{}': {e:#}", source.source.name))
+    }
+
     pub fn new() -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -40,6 +66,9 @@ impl Fetcher {
 
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            // Chapter loads hold the loading screen open, so they have to end eventually.
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -80,7 +109,7 @@ impl Fetcher {
                     mode: DynamicMode::Single,
                 } => url_pattern
                     .replace("{book_id}", book_id)
-                    .replace("{base_url}", &source.source.url.trim_end_matches('/')),
+                    .replace("{base_url}", source.source.url.trim_end_matches('/')),
                 _ => String::new(),
             },
             _ => String::new(),
@@ -97,7 +126,7 @@ impl Fetcher {
                 } => Some(
                     url_pattern
                         .replace("{book_id}", book_id)
-                        .replace("{base_url}", &source.source.url.trim_end_matches('/')),
+                        .replace("{base_url}", source.source.url.trim_end_matches('/')),
                 ),
                 _ => None,
             },
@@ -119,7 +148,7 @@ impl Fetcher {
                 } => url_pattern
                     .replace("{book_id}", book_id)
                     .replace("{chapter_id}", chapter_id)
-                    .replace("{base_url}", &source.source.url.trim_end_matches('/')),
+                    .replace("{base_url}", source.source.url.trim_end_matches('/')),
                 _ => String::new(),
             },
             _ => String::new(),
@@ -183,6 +212,17 @@ impl Fetcher {
         book_id: &str,
         page: i32,
     ) -> Result<Vec<ParsedChapterInfo>, String> {
+        let id = book_id.to_string();
+        let combined = Self::try_combined(
+            source,
+            &source.config.chapters_list,
+            "getChapters",
+            move |f| f.call((id, page)),
+        );
+        if let Some(chapters) = combined.await? {
+            return Ok(chapters);
+        }
+
         let html = match &source.config.chapters_list.fetch {
             FetchMethod::Rust { .. } => {
                 let base_url = Self::resolve_chapters_list_url(source, book_id)
@@ -222,13 +262,23 @@ impl Fetcher {
         source: &SourceWithConfig,
         book_id: String,
     ) -> Result<ParsedBookDetails, String> {
+        let id = book_id.clone();
+        let combined =
+            Self::try_combined(source, &source.config.details, "getBookDetails", move |f| {
+                f.call((id,))
+            });
+        if let Some(details) = combined.await? {
+            return Ok(details);
+        }
+
         let html = match &source.config.details.fetch {
             FetchMethod::Rust { .. } => {
                 let url = Self::resolve_details_url(source, &book_id);
                 self.fetch_native_url(&url).await?
             }
             FetchMethod::Js => {
-                let fetcher = ConfigurableFetcher::new(source.source.id.clone(), source.config.clone());
+                let fetcher =
+                    ConfigurableFetcher::new(source.source.id.clone(), source.config.clone());
                 fetcher
                     .fetch_details(&book_id)
                     .await
@@ -242,7 +292,8 @@ impl Fetcher {
         match &source.config.details.parse {
             ParseMethod::Rust => Err(NATIVE_PARSE_MSG.to_string()),
             ParseMethod::Js => {
-                let parser = ConfigurableParser::new(source.source.id.clone(), source.config.clone());
+                let parser =
+                    ConfigurableParser::new(source.source.id.clone(), source.config.clone());
                 parser
                     .parse_book_details(&html, book_id)
                     .map_err(|e| e.to_string())
@@ -251,6 +302,12 @@ impl Fetcher {
     }
 
     pub async fn get_home(&self, source: &SourceWithConfig) -> Result<Vec<HomeSection>, String> {
+        if let Some(sections) =
+            Self::try_combined(source, &source.config.home, "getHome", |f| f.call(())).await?
+        {
+            return Ok(sections);
+        }
+
         // 1. Fetching Phase
         //let config_clone = source.config.clone();
         let html = match &source.config.home.fetch {
@@ -263,7 +320,7 @@ impl Fetcher {
                     )
                 })?
             }
-            FetchMethod::Js { .. } => {
+            FetchMethod::Js => {
                 // 1. Define the variables you need to move into the background thread
                 let config_clone = source.config.clone();
                 let source_id = source.source.id.clone();
@@ -298,7 +355,8 @@ impl Fetcher {
                 source.source.name
             )),
             ParseMethod::Js => {
-                let parser = ConfigurableParser::new(source.source.id.clone(), source.config.clone());
+                let parser =
+                    ConfigurableParser::new(source.source.id.clone(), source.config.clone());
                 parser.parse_home(&html, &source.source.url).map_err(|e| {
                     format!("JS parsing failed for source '{}': {e}", source.source.name)
                 })
@@ -311,13 +369,25 @@ impl Fetcher {
         book_id: String,
         chapter_id: String,
     ) -> Result<ParsedChapter, String> {
+        let (b_id, c_id) = (book_id.clone(), chapter_id.clone());
+        let combined = Self::try_combined(
+            source,
+            &source.config.chapter,
+            "getChapterContent",
+            move |f| f.call((b_id, c_id)),
+        );
+        if let Some(chapter) = combined.await? {
+            return Ok(chapter);
+        }
+
         let html = match &source.config.chapter.fetch {
             FetchMethod::Rust { .. } => {
                 let url = Self::resolve_chapter_url(source, &book_id, &chapter_id);
                 self.fetch_native_url(&url).await?
             }
-            FetchMethod::Js { .. } => {
-                let fetcher = ConfigurableFetcher::new(source.source.id.clone(), source.config.clone());
+            FetchMethod::Js => {
+                let fetcher =
+                    ConfigurableFetcher::new(source.source.id.clone(), source.config.clone());
                 fetcher
                     .fetch_chapter_content(&book_id, &chapter_id)
                     .await
@@ -331,7 +401,8 @@ impl Fetcher {
         match &source.config.chapter.parse {
             ParseMethod::Rust => Err(NATIVE_PARSE_MSG.to_string()),
             ParseMethod::Js => {
-                let parser = ConfigurableParser::new(source.source.id.clone(), source.config.clone());
+                let parser =
+                    ConfigurableParser::new(source.source.id.clone(), source.config.clone());
                 parser
                     .parse_chapter_content(&html)
                     .map_err(|e| e.to_string())
@@ -351,14 +422,23 @@ impl Fetcher {
             .as_ref()
             .ok_or_else(|| "Search capability is not configured for this source".to_string())?;
 
+        let (kw, genre_val) = (keyword.to_string(), genre.unwrap_or("").to_string());
+        let combined = Self::try_combined(source, search_config, "getSearch", move |f| {
+            f.call((kw, genre_val))
+        });
+        if let Some(results) = combined.await? {
+            return Ok(results);
+        }
+
         let html = match &search_config.fetch {
             FetchMethod::Rust { .. } => {
                 let url = Self::resolve_search_url(source, keyword, genre)
                     .ok_or_else(|| "Failed to resolve search URL".to_string())?;
                 self.fetch_native_url(&url).await?
             }
-            FetchMethod::Js { .. } => {
-                let fetcher = ConfigurableFetcher::new(source.source.id.clone(), source.config.clone());
+            FetchMethod::Js => {
+                let fetcher =
+                    ConfigurableFetcher::new(source.source.id.clone(), source.config.clone());
                 fetcher
                     .fetch_search(keyword, genre)
                     .await
@@ -372,12 +452,12 @@ impl Fetcher {
         match &search_config.parse {
             ParseMethod::Rust => Err(NATIVE_PARSE_MSG.to_string()),
             ParseMethod::Js => {
-                let parser = ConfigurableParser::new(source.source.id.clone(), source.config.clone());
+                let parser =
+                    ConfigurableParser::new(source.source.id.clone(), source.config.clone());
                 parser
                     .parse_search_results(&html)
                     .map_err(|e| e.to_string())
             }
         }
     }
-
 }

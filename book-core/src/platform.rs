@@ -96,6 +96,18 @@ pub fn get_covers_dir() -> PathBuf {
     covers_dir
 }
 
+/// Get the directory where imported source plugins (`sources/<id>/index.js`) are stored.
+pub fn get_sources_dir() -> PathBuf {
+    let sources_dir = get_app_data_dir().join("sources");
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = std::fs::create_dir_all(&sources_dir);
+    }
+
+    sources_dir
+}
+
 /// Initialize platform-specific logging
 pub fn init_logging() {
     #[cfg(target_os = "android")]

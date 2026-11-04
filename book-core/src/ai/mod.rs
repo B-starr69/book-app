@@ -1,0 +1,158 @@
+//! Reading assistant: chapter summaries, story recaps, character notes and Q&A.
+//!
+//! Generation runs on-device through llama.cpp (`local-ai` feature). Prompts and
+//! storage are backend-agnostic so a cloud backend can slot in later.
+
+pub mod cloud;
+#[cfg(feature = "local-ai")]
+pub mod local;
+pub mod prompts;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{bail, Context, Result};
+
+use crate::platform;
+
+/// Returned when a generation or download is cancelled by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+pub fn is_cancelled(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Cancelled>().is_some()
+}
+
+/// A downloadable GGUF model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub url: &'static str,
+    pub file_name: &'static str,
+    pub size_bytes: u64,
+}
+
+impl std::fmt::Display for ModelInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({:.1} GB)", self.name, self.size_bytes as f64 / 1e9)
+    }
+}
+
+pub const DEFAULT_MODEL_ID: &str = "qwen2.5-3b";
+
+pub const MODELS: &[ModelInfo] = &[
+    ModelInfo {
+        id: "qwen2.5-3b",
+        name: "Qwen2.5 3B",
+        description: "Best balance of quality and speed.",
+        url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+        file_name: "qwen2.5-3b-instruct-q4_k_m.gguf",
+        size_bytes: 2_104_932_768,
+    },
+    ModelInfo {
+        id: "qwen2.5-1.5b",
+        name: "Qwen2.5 1.5B",
+        description: "About twice as fast, rougher summaries.",
+        url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        file_name: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        size_bytes: 1_117_320_736,
+    },
+    ModelInfo {
+        id: "llama3.2-3b",
+        name: "Llama 3.2 3B",
+        description: "More natural prose, looser with formatting.",
+        url: "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+        file_name: "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+        size_bytes: 2_019_377_696,
+    },
+];
+
+pub fn model_info(id: &str) -> Option<&'static ModelInfo> {
+    MODELS.iter().find(|m| m.id == id)
+}
+
+pub fn models_dir() -> PathBuf {
+    platform::get_app_data_dir().join("models")
+}
+
+pub fn model_path(model: &ModelInfo) -> PathBuf {
+    models_dir().join(model.file_name)
+}
+
+/// A model counts as installed only once its download completed (partial files use `.part`).
+pub fn is_model_downloaded(model: &ModelInfo) -> bool {
+    std::fs::metadata(model_path(model)).is_ok_and(|m| m.len() == model.size_bytes)
+}
+
+/// Downloads `model`, resuming a previous partial download if there is one.
+/// `on_progress(downloaded, total)` is called as bytes arrive.
+pub async fn download_model(
+    model: &ModelInfo,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf> {
+    use tokio::io::AsyncWriteExt;
+
+    let final_path = model_path(model);
+    if is_model_downloaded(model) {
+        return Ok(final_path);
+    }
+    tokio::fs::create_dir_all(models_dir()).await?;
+    let part_path = final_path.with_extension("gguf.part");
+    let mut downloaded = tokio::fs::metadata(&part_path).await.map_or(0, |m| m.len());
+
+    let client = reqwest::Client::new();
+    let mut request = client.get(model.url);
+    if downloaded > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={downloaded}-"));
+    }
+    let mut response = request
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .with_context(|| format!("Failed to download {}", model.name))?;
+
+    let resumed = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    if !resumed {
+        downloaded = 0;
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(resumed)
+        .truncate(!resumed)
+        .open(&part_path)
+        .await?;
+
+    on_progress(downloaded, model.size_bytes);
+    while let Some(chunk) = response.chunk().await? {
+        if cancel.load(Ordering::Relaxed) {
+            file.flush().await?;
+            bail!(Cancelled);
+        }
+        file.write_all(&chunk).await?;
+        downloaded += chunk.len() as u64;
+        on_progress(downloaded, model.size_bytes);
+    }
+    file.flush().await?;
+    drop(file);
+
+    if downloaded != model.size_bytes {
+        bail!(
+            "Download incomplete: got {downloaded} of {} bytes",
+            model.size_bytes
+        );
+    }
+    tokio::fs::rename(&part_path, &final_path).await?;
+    Ok(final_path)
+}

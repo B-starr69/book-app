@@ -9,4 +9,7 @@ target
 .aider*
 *.db
 *_sources
-/book-iced/assets
+
+# Local TTS model/voice files (not used by the build; kokoro-tiny fetches its own)
+book-iced/assets/*.onnx
+book-iced/assets/tts/

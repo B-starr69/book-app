@@ -7,8 +7,13 @@ use std::fs;
 use std::path::Path;
 use url::Url;
 
-/// Import sources from a GitHub repository's `sources/` directory.
-/// Expects a structured folder ecosystem: sources/<id>/metadata.json, index.js
+/// Import source plugins from a GitHub repository.
+///
+/// The preferred layout is `<id>/metadata.json` and `<id>/index.js` at the
+/// repository root. The legacy `sources/<id>/...` layout remains supported.
+///
+/// `base_dir` should be the app data directory; scripts are written to
+/// `{base_dir}/sources/<id>/`.
 pub async fn import_from_github(
     repo_url: &str,
     base_dir: &Path, // FIX: Added base_dir to prevent hardcoded relative path issues
@@ -49,34 +54,70 @@ pub async fn import_from_github(
     // FIX: Propagate database errors instead of silently ignoring them
     db.save_repository(&repository).await?;
 
-    let api_url = format!(
+    // 2. Fetch the directory index list. Root-level source folders are the
+    // canonical layout; fall back to the old `sources/` directory.
+    let root_api = format!("https://api.github.com/repos/{}/{}/contents", owner, repo);
+    let legacy_api = format!(
         "https://api.github.com/repos/{}/{}/contents/sources",
         owner, repo
     );
-
-    // 2. Fetch the directory index list
-    let resp = client
-        .get(&api_url)
+    let mut layout_prefix = String::new();
+    let mut resp = client
+        .get(&root_api)
         .header(USER_AGENT, "book-app-importer")
         .header(ACCEPT, "application/vnd.github.v3+json")
         .send()
         .await?;
 
     if !resp.status().is_success() {
+        resp = client
+            .get(&legacy_api)
+            .header(USER_AGENT, "book-app-importer")
+            .header(ACCEPT, "application/vnd.github.v3+json")
+            .send()
+            .await?;
+        layout_prefix = "sources/".to_string();
+    }
+
+    if !resp.status().is_success() {
         return Err(anyhow!(
-            "GitHub Directory API request returned status: {}",
+            "GitHub source directory request returned status: {}",
             resp.status()
         ));
     }
 
-    let items: serde_json::Value = resp.json().await?;
+    let mut items: serde_json::Value = resp.json().await?;
+    if layout_prefix.is_empty() {
+        let root_directories = items
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item.get("type").and_then(|t| t.as_str()) == Some("dir"))
+            .filter_map(|item| item.get("name").and_then(|n| n.as_str()))
+            .collect::<Vec<_>>();
+
+        // A repository containing only the legacy `sources/` directory is
+        // still accepted, while root-level source folders remain preferred.
+        if root_directories.len() == 1 && root_directories[0] == "sources" {
+            let legacy_resp = client
+                .get(&legacy_api)
+                .header(USER_AGENT, "book-app-importer")
+                .header(ACCEPT, "application/vnd.github.v3+json")
+                .send()
+                .await?;
+            if legacy_resp.status().is_success() {
+                items = legacy_resp.json().await?;
+                layout_prefix = "sources/".to_string();
+            }
+        }
+    }
     let mut imported_source_ids = Vec::new();
 
     let Some(directories_array) = items.as_array() else {
         return Ok(imported_source_ids);
     };
 
-    // 3. Process every sub-directory found under `sources/`
+    // 3. Process every source directory in the selected repository layout.
     for item in directories_array {
         if item.get("type").and_then(|t| t.as_str()) != Some("dir") {
             continue;
@@ -86,8 +127,8 @@ pub async fn import_from_github(
         };
 
         let dir_api = format!(
-            "https://api.github.com/repos/{}/{}/contents/sources/{}",
-            owner, repo, dir_name
+            "https://api.github.com/repos/{}/{}/contents/{}{}",
+            owner, repo, layout_prefix, dir_name
         );
         let dir_resp = client
             .get(&dir_api)
@@ -98,7 +139,8 @@ pub async fn import_from_github(
 
         if !dir_resp.status().is_success() {
             eprintln!(
-                "Skipping 'sources/{}': Content query failed with status {}",
+                "Skipping '{}{}': Content query failed with status {}",
+                layout_prefix,
                 dir_name,
                 dir_resp.status()
             );
@@ -137,8 +179,8 @@ pub async fn import_from_github(
 
         if metadata_txt.is_empty() {
             eprintln!(
-                "Skipping 'sources/{}': Required 'metadata.json' file is missing",
-                dir_name
+                "Skipping '{}{}': Required 'metadata.json' file is missing",
+                layout_prefix, dir_name
             );
             continue;
         }
@@ -148,8 +190,8 @@ pub async fn import_from_github(
             Ok(valid_model) => valid_model,
             Err(serde_err) => {
                 eprintln!(
-                    "Skipping 'sources/{}' due to critical strict metadata structural violations: {}",
-                    dir_name, serde_err
+                    "Skipping '{}{}' due to critical strict metadata structural violations: {}",
+                    layout_prefix, dir_name, serde_err
                 );
                 continue;
             }

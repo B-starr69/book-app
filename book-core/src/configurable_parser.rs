@@ -49,8 +49,15 @@ impl ConfigurableParser {
     /// Helper to load script content, run QuickJS environment, and execute the specified JS parser function.
     fn execute_js_parser<T: DeserializeOwned>(&self, function_name: &str, arg: &str) -> Result<T> {
         let script_path = self.config.script_path.as_deref().unwrap_or("index.js");
-        let script = crate::storage::load_script_content(&self.source_id, script_path)
-            .map_err(|e| anyhow!("Failed to load script content for source '{}' from '{}': {}", self.source_id, script_path, e))?;
+        let script =
+            crate::storage::load_script_content(&self.source_id, script_path).map_err(|e| {
+                anyhow!(
+                    "Failed to load script content for source '{}' from '{}': {}",
+                    self.source_id,
+                    script_path,
+                    e
+                )
+            })?;
 
         let rt = Runtime::new().map_err(|e| anyhow!("Failed to create JS runtime: {e}"))?;
         let ctx = rquickjs::Context::full(&rt)
@@ -61,16 +68,20 @@ impl ConfigurableParser {
                 .map_err(|e| anyhow!("JS evaluation failed for script '{}': {e}", script_path))?;
 
             let globals = ctx.globals();
-            let parse_fn: Function = globals
-                .get(function_name)
-                .map_err(|e| anyhow!("Failed to find JS function '{function_name}' in script '{}': {e}", script_path))?;
+            let parse_fn: Function = globals.get(function_name).map_err(|e| {
+                anyhow!(
+                    "Failed to find JS function '{function_name}' in script '{}': {e}",
+                    script_path
+                )
+            })?;
 
             let value: Value = parse_fn
                 .call((arg,))
                 .map_err(|e| anyhow!("JS function '{function_name}' execution failed: {e}"))?;
 
-            let result: T = Self::js_value_to_rust(&ctx, value)
-                .map_err(|e| anyhow!("Failed to deserialize JS result of '{function_name}': {e}"))?;
+            let result: T = Self::js_value_to_rust(&ctx, value).map_err(|e| {
+                anyhow!("Failed to deserialize JS result of '{function_name}': {e}")
+            })?;
 
             Ok(result)
         })

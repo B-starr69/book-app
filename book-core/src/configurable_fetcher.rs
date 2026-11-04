@@ -1,6 +1,7 @@
 use crate::models::SourceConfig;
-use anyhow::{anyhow, Result};
-use rquickjs::{Context, Function, Runtime};
+use anyhow::{anyhow, Context as _, Result};
+use rquickjs::{Context, Ctx, Function, Runtime, Value};
+use serde::de::DeserializeOwned;
 
 /// A fetcher that uses JavaScript via QuickJS for dynamic content fetching.
 pub struct ConfigurableFetcher {
@@ -31,10 +32,8 @@ impl ConfigurableFetcher {
 
     pub async fn fetch_details(&self, book_id: &str) -> Result<String> {
         let book_id = book_id.to_string();
-        let res = self
-            .call_js_fetch("fetchBookDetails", move |func| func.call((book_id,)))
-            .await;
-        return res;
+        self.call_js_fetch("fetchBookDetails", move |func| func.call((book_id,)))
+            .await
     }
 
     pub async fn fetch_chapters_list(&self, book_id: &str, page: i32) -> Result<String> {
@@ -66,10 +65,58 @@ impl ConfigurableFetcher {
             .await
     }
 
-    /// A consolidated, generic async runner that handles thread offloading (spawn_blocking).
+    /// Calls a one-step function (e.g. `getBookDetails`) that fetches *and* parses in a
+    /// single script run, returning its result deserialized. Returns `Ok(None)` when the
+    /// script doesn't define the function, so callers can fall back to `fetchX` + `parseX`.
+    pub async fn call_combined<T, F>(
+        &self,
+        function_name: &'static str,
+        call_op: F,
+    ) -> Result<Option<T>>
+    where
+        T: DeserializeOwned + Send + 'static,
+        F: for<'js> FnOnce(Function<'js>) -> rquickjs::Result<Value<'js>> + Send + 'static,
+    {
+        let json = self
+            .with_script(move |ctx| {
+                let Some(func) = ctx.globals().get::<_, Option<Function>>(function_name)? else {
+                    return Ok(None);
+                };
+                let value = call_op(func)?;
+                let json = ctx
+                    .json_stringify(value)?
+                    .map(|s| s.to_string())
+                    .transpose()?
+                    .unwrap_or_else(|| "null".to_string());
+                Ok(Some(json))
+            })
+            .await?;
+
+        json.map(|json| {
+            serde_json::from_str(&json).with_context(|| {
+                format!("'{function_name}' returned data in an unexpected shape:\n{json}")
+            })
+        })
+        .transpose()
+    }
+
     async fn call_js_fetch<F>(&self, function_name: &'static str, call_op: F) -> Result<String>
     where
         F: FnOnce(Function) -> Result<String, rquickjs::Error> + Send + 'static,
+    {
+        self.with_script(move |ctx| {
+            let func: Function = ctx.globals().get(function_name)?;
+            call_op(func)
+        })
+        .await
+    }
+
+    /// Runs `op` on a blocking worker thread inside a fresh QuickJS context, with the
+    /// source script evaluated and the native helpers (`fetchUrl`, `sleep`) installed.
+    async fn with_script<T, F>(&self, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: for<'js> FnOnce(&Ctx<'js>) -> rquickjs::Result<T> + Send + 'static,
     {
         // Capture required variables for the blocking thread
         let source_id = self.source_id.clone();
@@ -79,69 +126,81 @@ impl ConfigurableFetcher {
 
         // Move the CPU-heavy QuickJS execution entirely to a blocking worker thread
         tokio::task::spawn_blocking(move || {
-            let script = if let Some(ref path) = script_path {
-                crate::storage::load_script_content(&source_id, path).map_err(|e| {
-                    rquickjs::Error::new_into_js_message("io", "String", e.to_string())
-                })?
-            } else {
-                String::new()
+            let script = match script_path {
+                Some(ref path) => crate::storage::load_script_content(&source_id, path)
+                    .with_context(|| format!("Failed to load script for source '{source_id}'"))?,
+                None => String::new(),
             };
 
             let rt = Runtime::new()?;
             let ctx = Context::full(&rt)?;
 
             ctx.with(|ctx| {
-                // Register helpers with our pre-built client and handle
-                let globals = ctx.globals();
-
-                // Set up fetchUrl native binding
-                globals.set(
-                    "fetchUrl",
-                    rquickjs::Function::new(
-                        ctx.clone(),
-                        move |url: String| -> Result<String, rquickjs::Error> {
-                            let client = client.clone();
-                            println!("{}", &url);
-                            handle.block_on(async move {
-                                let resp = client.get(&url).send().await.map_err(|e| {
-                                    rquickjs::Error::new_into_js_message(
-                                        "reqwest",
-                                        "String",
-                                        e.to_string(),
-                                    )
-                                })?;
-                                let text = resp.text().await.map_err(|e| {
-                                    rquickjs::Error::new_into_js_message(
-                                        "reqwest",
-                                        "String",
-                                        e.to_string(),
-                                    )
-                                })?;
-                                Ok(text)
-                            })
-                        },
-                    )?,
-                )?;
-
-                // Set up sleep native binding to prevent rate limits
-                globals.set(
-                    "sleep",
-                    rquickjs::Function::new(
-                        ctx.clone(),
-                        |ms: u64| {
-                            std::thread::sleep(std::time::Duration::from_millis(ms));
-                        },
-                    )?,
-                )?;
-
-                // Evaluate script and invoke target function
-                ctx.eval::<(), _>(script.as_bytes())?;
-                let func: Function = globals.get(function_name)?;
-                let val: String = call_op(func)?;
-                Ok(val)
+                install_helpers(&ctx, client, handle)?;
+                ctx.eval::<(), _>(script.as_bytes())
+                    .and_then(|()| op(&ctx))
+                    .map_err(|e| js_error(&ctx, e))
             })
         })
         .await
         .map_err(|e| anyhow!("JS Execution thread panicked: {}", e))?
+    }
+}
+
+/// Registers the native functions source scripts can call.
+fn install_helpers(
+    ctx: &Ctx<'_>,
+    client: reqwest::Client,
+    handle: tokio::runtime::Handle,
+) -> Result<()> {
+    let globals = ctx.globals();
+
+    // fetchUrl(url) -> response body; throws on network errors and HTTP error statuses
+    globals.set(
+        "fetchUrl",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, url: String| -> Result<String, rquickjs::Error> {
+                let client = client.clone();
+                log::debug!("fetchUrl {url}");
+                let body = handle.block_on(async move {
+                    client
+                        .get(&url)
+                        .send()
+                        .await
+                        .and_then(|r| r.error_for_status())?
+                        .text()
+                        .await
+                });
+                // Throw a plain JS Error so scripts (and the UI) see the real reason.
+                body.map_err(|e| {
+                    rquickjs::Exception::throw_message(&ctx, &format!("Request failed: {e}"))
+                })
+            },
+        )?,
+    )?;
+
+    // sleep(ms), so scripts can pace requests and avoid rate limits
+    globals.set(
+        "sleep",
+        Function::new(ctx.clone(), |ms: u64| {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        })?,
+    )?;
+    Ok(())
+}
+
+/// Turns a QuickJS error into one carrying the script's own message when it threw.
+fn js_error(ctx: &Ctx<'_>, err: rquickjs::Error) -> anyhow::Error {
+    if !err.is_exception() {
+        return anyhow!(err);
+    }
+    let thrown = ctx.catch();
+    match thrown.as_exception() {
+        Some(exception) => anyhow!("{exception}"),
+        None => match ctx.json_stringify(thrown) {
+            Ok(Some(s)) => anyhow!("Script threw {}", s.to_string().unwrap_or_default()),
+            _ => anyhow!("Script threw an exception"),
+        },
     }
 }

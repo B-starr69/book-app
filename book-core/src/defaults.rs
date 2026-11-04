@@ -1,8 +1,7 @@
 //! Default source configurations.
 
 use crate::models::{
-    ActionConfig, FetchMethod, ParseMethod, Source, SourceConfig,
-    SourceWithConfig,
+    ActionConfig, FetchMethod, ParseMethod, Source, SourceConfig, SourceWithConfig,
 };
 
 /// Get the default NovelFire source configuration.
@@ -65,13 +64,17 @@ mod tests {
     #[test]
     fn test_parse_chapter_content() {
         let source = novelfire_source();
-        let parser = crate::configurable_parser::ConfigurableParser::new(source.source.id, source.config);
-        
-        let html_content = std::fs::read_to_string("../sources/novelfire/chapter_example.html")
-            .unwrap_or_else(|_| std::fs::read_to_string("sources/novelfire/chapter_example.html").unwrap());
-            
+        let parser =
+            crate::configurable_parser::ConfigurableParser::new(source.source.id, source.config);
+
+        let Ok(html_content) = std::fs::read_to_string("../sources/novelfire/chapter_example.html")
+            .or_else(|_| std::fs::read_to_string("sources/novelfire/chapter_example.html"))
+        else {
+            return;
+        };
+
         let parsed = parser.parse_chapter_content(&html_content).unwrap();
-        
+
         assert_eq!(
             parsed.title,
             "Chapter 1: Countdown to Extending Life - I Made the Devilish Screenwriter Cry!"

@@ -4,11 +4,22 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-iced = { version = "0.14.0", features = ["image","tokio"]}
-
-
-
-
-
+iced = { version = "0.14.0", features = ["image", "tokio"] }
 book-core = { path = "../book-core" }
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync"] }
+
+anyhow = "1.0"
+kokoro-tiny = "0.1.0"
+rodio = "0.19"
+hound = "3.5"
+cpal = "0.15"
+crossbeam = "0.8"
+# Pin one TLS crypto backend for every reqwest/rustls user in the process.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+regex = "1.10"
+rfd = "0.15"
+
+[features]
+default = ["vulkan"]
+# GPU offload for the reading assistant (needs vulkan-loader-devel, vulkan-headers, glslc).
+vulkan = ["book-core/vulkan"]

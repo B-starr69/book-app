@@ -81,14 +81,19 @@ pub fn parse_html(html: &str) -> Vec<ReaderBlock> {
                     }
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         flush_paragraph(&mut blocks, &mut current_paragraph);
-                        let level = tag_name.chars().nth(1).unwrap_or('3').to_digit(10).unwrap_or(3) as u8;
+                        let level = tag_name
+                            .chars()
+                            .nth(1)
+                            .unwrap_or('3')
+                            .to_digit(10)
+                            .unwrap_or(3) as u8;
                         current_heading = Some((String::new(), level));
                     }
                     "/h1" | "/h2" | "/h3" | "/h4" | "/h5" | "/h6" => {
-                        if let Some((text, level)) = current_heading.take() {
-                            if !text.trim().is_empty() {
-                                blocks.push(ReaderBlock::Heading(text.trim().to_string(), level));
-                            }
+                        if let Some((text, level)) = current_heading.take()
+                            && !text.trim().is_empty()
+                        {
+                            blocks.push(ReaderBlock::Heading(text.trim().to_string(), level));
                         }
                     }
                     "img" => {
@@ -105,7 +110,7 @@ pub fn parse_html(html: &str) -> Vec<ReaderBlock> {
                 if text_trimmed.is_empty() {
                     continue;
                 }
-                
+
                 if let Some((h_text, _)) = &mut current_heading {
                     h_text.push_str(&text_trimmed);
                 } else {
@@ -169,17 +174,16 @@ fn unescape_html(html: &str) -> String {
                 "apos" => cleaned.push('\''),
                 "nbsp" => cleaned.push(' '),
                 _ => {
-                    if entity.starts_with('#') {
-                        let parsed = if entity.starts_with("#x") {
-                            u32::from_str_radix(&entity[2..], 16)
-                        } else {
-                            entity[1..].parse::<u32>()
+                    if let Some(numeric) = entity.strip_prefix('#') {
+                        let parsed = match numeric.strip_prefix(['x', 'X']) {
+                            Some(hex) => u32::from_str_radix(hex, 16),
+                            None => numeric.parse::<u32>(),
                         };
-                        if let Ok(code) = parsed {
-                            if let Some(unicode_char) = std::char::from_u32(code) {
-                                cleaned.push(unicode_char);
-                                continue;
-                            }
+                        if let Ok(code) = parsed
+                            && let Some(unicode_char) = std::char::from_u32(code)
+                        {
+                            cleaned.push(unicode_char);
+                            continue;
                         }
                     }
                     cleaned.push('&');
@@ -210,5 +214,18 @@ fn parse_image_src(tag: &str) -> Option<String> {
         }
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unescape_html;
+
+    #[test]
+    fn decodes_numeric_entities() {
+        assert_eq!(unescape_html("&#8212;"), "\u{2014}");
+        assert_eq!(unescape_html("&#x2014;"), "\u{2014}");
+        assert_eq!(unescape_html("&#X2014;"), "\u{2014}");
+        assert_eq!(unescape_html("a &amp; b"), "a & b");
     }
 }
