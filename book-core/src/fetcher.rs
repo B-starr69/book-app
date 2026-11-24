@@ -1,8 +1,9 @@
 use crate::configurable_fetcher::ConfigurableFetcher;
 use crate::configurable_parser::ConfigurableParser;
 use crate::models::{
-    ActionConfig, DynamicMode, FetchMethod, HomeSection, NativeTarget, ParseMethod,
-    ParsedBookDetails, ParsedChapter, ParsedChapterInfo, SearchResult, SourceWithConfig,
+    resolve_filters, ActionConfig, DynamicMode, FetchMethod, FilterValue, FilterValues,
+    HomeSection, ListingConfig, NativeTarget, ParseMethod, ParsedBookDetails, ParsedChapter,
+    ParsedChapterInfo, ResultsPage, SourceWithConfig,
 };
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, USER_AGENT};
 
@@ -155,34 +156,36 @@ impl Fetcher {
         }
     }
 
-    pub fn resolve_search_url(
+    /// Builds a native listing URL from `url_pattern`, filling `{base_url}`,
+    /// `{keyword}`, `{page}` and `{<filter id>}` (lists joined with commas).
+    pub fn resolve_listing_url(
         source: &SourceWithConfig,
+        listing: &ListingConfig,
         keyword: &str,
-        genre: Option<&str>,
+        filters: &FilterValues,
+        page: i32,
     ) -> Option<String> {
-        let search_config = source.config.search.as_ref()?;
-
-        match &search_config.fetch {
-            FetchMethod::Rust { target } => match target {
-                NativeTarget::Static { url } if !url.is_empty() => Some(url.clone()),
-                NativeTarget::Dynamic { url_pattern, .. } => {
-                    let encoded_keyword = urlencoding::encode(keyword);
-                    let encoded_genre = genre
-                        .map(|g| urlencoding::encode(g).into_owned())
-                        .unwrap_or_default();
-                    let base_url = source.source.url.trim_end_matches('/');
-
-                    Some(
-                        url_pattern
-                            .replace("{keyword}", &encoded_keyword)
-                            .replace("{genre}", &encoded_genre)
-                            .replace("{base_url}", base_url),
-                    )
-                }
-                _ => None,
-            },
-            _ => None,
+        let FetchMethod::Rust { target } = &listing.action.fetch else {
+            return None;
+        };
+        let pattern = match target {
+            NativeTarget::Static { url } if !url.is_empty() => return Some(url.clone()),
+            NativeTarget::Dynamic { url_pattern, .. } => url_pattern,
+            _ => return None,
+        };
+        let mut url = pattern
+            .replace("{base_url}", source.source.url.trim_end_matches('/'))
+            .replace("{keyword}", &urlencoding::encode(keyword))
+            .replace("{page}", &page.to_string());
+        for (id, value) in filters {
+            let value = match value {
+                FilterValue::Bool(b) => b.to_string(),
+                FilterValue::Text(t) => t.clone(),
+                FilterValue::List(items) => items.join(","),
+            };
+            url = url.replace(&format!("{{{id}}}"), &urlencoding::encode(&value));
         }
+        Some(url)
     }
 
     // -------------------------------------------------------------------------
@@ -410,37 +413,76 @@ impl Fetcher {
         }
     }
 
+    /// One page of keyword search results. `filters` are the user's choices for
+    /// the source's search filters; missing or invalid ones fall back to defaults.
     pub async fn search_books(
         &self,
         source: &SourceWithConfig,
         keyword: &str,
-        genre: Option<&str>,
-    ) -> Result<Vec<SearchResult>, String> {
-        let search_config = source
+        filters: &FilterValues,
+        page: i32,
+    ) -> Result<ResultsPage, String> {
+        let listing = source
             .config
             .search
             .as_ref()
-            .ok_or_else(|| "Search capability is not configured for this source".to_string())?;
+            .ok_or_else(|| format!("{} can't search", source.source.name))?;
+        self.get_listing(source, listing, ListingKind::Search(keyword.to_string()), filters, page)
+            .await
+    }
 
-        let (kw, genre_val) = (keyword.to_string(), genre.unwrap_or("").to_string());
-        let combined = Self::try_combined(source, search_config, "getSearch", move |f| {
-            f.call((kw, genre_val))
+    /// One page of the source's browse listing (no keyword; filters only).
+    pub async fn browse_books(
+        &self,
+        source: &SourceWithConfig,
+        filters: &FilterValues,
+        page: i32,
+    ) -> Result<ResultsPage, String> {
+        let listing = source
+            .config
+            .browse
+            .as_ref()
+            .ok_or_else(|| format!("{} has no browse listing", source.source.name))?;
+        self.get_listing(source, listing, ListingKind::Browse, filters, page)
+            .await
+    }
+
+    async fn get_listing(
+        &self,
+        source: &SourceWithConfig,
+        listing: &ListingConfig,
+        kind: ListingKind,
+        filters: &FilterValues,
+        page: i32,
+    ) -> Result<ResultsPage, String> {
+        let page = page.max(1);
+        let filters = resolve_filters(&listing.filters, filters);
+        let filters_json = serde_json::to_string(&filters).map_err(|e| e.to_string())?;
+        let keyword = kind.keyword().map(str::to_string);
+
+        let (args_keyword, args_filters) = (keyword.clone(), filters_json.clone());
+        let combined = Self::try_combined(source, &listing.action, kind.get_fn(), move |f| {
+            call_listing(f, args_keyword, &args_filters, page)
         });
         if let Some(results) = combined.await? {
             return Ok(results);
         }
 
-        let html = match &search_config.fetch {
+        let payload = match &listing.action.fetch {
             FetchMethod::Rust { .. } => {
-                let url = Self::resolve_search_url(source, keyword, genre)
-                    .ok_or_else(|| "Failed to resolve search URL".to_string())?;
+                let url = Self::resolve_listing_url(
+                    source,
+                    listing,
+                    keyword.as_deref().unwrap_or(""),
+                    &filters,
+                    page,
+                )
+                .ok_or_else(|| "Failed to resolve listing URL".to_string())?;
                 self.fetch_native_url(&url).await?
             }
             FetchMethod::Js => {
-                let fetcher =
-                    ConfigurableFetcher::new(source.source.id.clone(), source.config.clone());
-                fetcher
-                    .fetch_search(keyword, genre)
+                ConfigurableFetcher::new(source.source.id.clone(), source.config.clone())
+                    .fetch_listing(kind.fetch_fn(), keyword, filters_json, page)
                     .await
                     .map_err(|e| e.to_string())?
             }
@@ -449,15 +491,60 @@ impl Fetcher {
             }
         };
 
-        match &search_config.parse {
+        match &listing.action.parse {
             ParseMethod::Rust => Err(NATIVE_PARSE_MSG.to_string()),
-            ParseMethod::Js => {
-                let parser =
-                    ConfigurableParser::new(source.source.id.clone(), source.config.clone());
-                parser
-                    .parse_search_results(&html)
-                    .map_err(|e| e.to_string())
-            }
+            ParseMethod::Js => ConfigurableParser::new(source.source.id.clone(), source.config.clone())
+                .parse_listing(kind.parse_fn(), &payload)
+                .map_err(|e| e.to_string()),
         }
     }
 }
+
+/// Which listing a request is for; picks the script functions to call.
+enum ListingKind {
+    Search(String),
+    Browse,
+}
+
+impl ListingKind {
+    fn keyword(&self) -> Option<&str> {
+        match self {
+            ListingKind::Search(keyword) => Some(keyword),
+            ListingKind::Browse => None,
+        }
+    }
+    fn get_fn(&self) -> &'static str {
+        match self {
+            ListingKind::Search(_) => "getSearch",
+            ListingKind::Browse => "getBrowse",
+        }
+    }
+    fn fetch_fn(&self) -> &'static str {
+        match self {
+            ListingKind::Search(_) => "fetchSearch",
+            ListingKind::Browse => "fetchBrowse",
+        }
+    }
+    fn parse_fn(&self) -> &'static str {
+        match self {
+            ListingKind::Search(_) => "parseSearch",
+            ListingKind::Browse => "parseBrowse",
+        }
+    }
+}
+
+/// Calls a listing function as `fn(keyword, filters, page)` for search or
+/// `fn(filters, page)` for browse, with `filters` as a plain JS object.
+pub(crate) fn call_listing<'js, R: rquickjs::FromJs<'js>>(
+    f: rquickjs::Function<'js>,
+    keyword: Option<String>,
+    filters_json: &str,
+    page: i32,
+) -> rquickjs::Result<R> {
+    let filters = f.ctx().json_parse(filters_json.to_string())?;
+    match keyword {
+        Some(keyword) => f.call((keyword, filters, page)),
+        None => f.call((filters, page)),
+    }
+}
+

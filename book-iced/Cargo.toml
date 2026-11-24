@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 iced = { version = "0.14.0", features = ["image", "tokio"] }
-book-core = { path = "../book-core" }
+book-core = { path = "../book-core", default-features = false }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync"] }
 
 anyhow = "1.0"

@@ -1,6 +1,6 @@
 covers
 junk
-sources/
+/sources
 docs
 /library.db
 target

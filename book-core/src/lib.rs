@@ -7,6 +7,7 @@ pub mod defaults;
 pub mod epub_reader;
 pub mod fetcher;
 pub mod importer;
+mod js_html;
 pub mod models;
 pub mod platform;
 pub mod secrets;
@@ -15,7 +16,8 @@ pub use configurable_parser::ConfigurableParser;
 pub use database::{BookNote, Database, DatabaseMode, TursoConfig};
 pub use importer::{check_for_updates, import_from_github};
 pub use models::{
-    BaseBook, Book, BookFormat, Chapter, GenreInfo, HomeSection, Novel, ParsedBookDetails,
+    BaseBook, Book, BookFormat, Capability, Chapter, Filter, FilterKind, FilterOption, FilterValue,
+    FilterValues, HomeSection, ListingConfig, Novel, ParsedBookDetails, ResultsPage,
     ParsedChapter, ParsedChapterInfo, SearchResult, SectionLayout, Series, Source, SourceConfig,
     SourceWithConfig, Volume, WebNovel,
 };

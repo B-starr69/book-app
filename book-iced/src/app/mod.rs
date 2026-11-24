@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use book_core::database::Database;
 use book_core::models::Book;
+use book_core::models::{Capability, FilterValue, FilterValues, ResultsPage};
 use book_core::{HomeSection, SourceWithConfig};
 
 use crate::helpers::{bold_text, space_y};
@@ -12,6 +13,7 @@ use crate::theme;
 mod ai;
 mod discover;
 mod library;
+mod listing;
 mod nav;
 mod reader;
 mod search;
@@ -70,8 +72,19 @@ pub enum Message {
     SourceSelected(String),
     DiscoverSearchKeywordChanged(String),
     TriggerDiscoverSearch,
+    /// Leave the search or browse listing and go back to the source's home page.
     ClearDiscoverSearch,
-    DiscoverSearchResultsLoaded(Result<Vec<book_core::SearchResult>, String>),
+    /// Start (or restart, after changing filters) the selected source's browse listing.
+    OpenBrowse,
+    ToggleFilterPanel,
+    /// `(listing, filter id, value)`
+    SetFilter(Capability, String, FilterValue),
+    /// Adds or removes one option of a multi-select filter: `(listing, filter id, option)`.
+    ToggleFilterOption(Capability, String, String),
+    ResetFilters(Capability),
+    LoadMoreListing,
+    /// `(listing generation, page, result)`
+    ListingPageLoaded(u64, i32, Result<ResultsPage, String>),
     SearchKeywordChanged(String),
     TriggerSearch,
     SearchResultsLoaded(Result<Vec<book_core::SearchResult>, String>),
@@ -156,9 +169,14 @@ pub struct MyApp {
     pub is_importing: bool,
     pub selected_source_id: Option<String>,
     pub discover_keyword: String,
-    pub discover_search_results: Option<Vec<book_core::SearchResult>>,
-    pub is_discover_searching: bool,
-    pub discover_search_error: Option<String>,
+    /// The search or browse results replacing the home page, if any.
+    pub discover_listing: Option<listing::Listing>,
+    pub listing_generation: u64,
+    /// The user's filter choices for the selected source, by filter id.
+    pub search_filters: FilterValues,
+    pub browse_filters: FilterValues,
+    /// Discover shows the browse filter sheet instead of results.
+    pub show_filter_panel: bool,
     pub search_keyword: String,
     pub search_results: Option<Vec<book_core::SearchResult>>,
     pub is_searching: bool,
@@ -247,9 +265,11 @@ impl MyApp {
             is_importing: false,
             selected_source_id: None,
             discover_keyword: String::new(),
-            discover_search_results: None,
-            is_discover_searching: false,
-            discover_search_error: None,
+            discover_listing: None,
+            listing_generation: 0,
+            search_filters: FilterValues::new(),
+            browse_filters: FilterValues::new(),
+            show_filter_panel: false,
             search_keyword: String::new(),
             search_results: None,
             is_searching: false,
@@ -367,8 +387,14 @@ impl MyApp {
             | Message::SourceSelected(..)
             | Message::DiscoverSearchKeywordChanged(..)
             | Message::TriggerDiscoverSearch
-            | Message::ClearDiscoverSearch
-            | Message::DiscoverSearchResultsLoaded(..)) => self.update_discover(m),
+            | Message::ClearDiscoverSearch) => self.update_discover(m),
+            m @ (Message::OpenBrowse
+            | Message::ToggleFilterPanel
+            | Message::SetFilter(..)
+            | Message::ToggleFilterOption(..)
+            | Message::ResetFilters(..)
+            | Message::LoadMoreListing
+            | Message::ListingPageLoaded(..)) => self.update_listing(m),
             m @ (Message::SearchKeywordChanged(..)
             | Message::TriggerSearch
             | Message::SearchResultsLoaded(..)) => self.update_search(m),

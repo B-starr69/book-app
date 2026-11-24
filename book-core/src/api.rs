@@ -343,39 +343,62 @@ fn is_cached_book_incomplete(book: &Book, fetch_chapters: bool) -> bool {
 /// Get discover/home page sections for a source.
 pub async fn get_discover_page(source: &SourceWithConfig) -> Result<Vec<HomeSection>, String> {
     let fetcher = Fetcher::new();
-    fetcher.get_home(source).await
+    let mut sections = fetcher.get_home(source).await?;
+    for book in sections.iter_mut().flat_map(|s| s.books.iter_mut()) {
+        book.source_id = source.source.id.clone();
+        book.source_name = source.source.name.clone();
+    }
+    Ok(sections)
 }
 
-/// Search books by keyword on a single source, optionally filtered by genre.
-/// `genre` should be a `GenreInfo::value` from the source's `genres` list.
-pub async fn search_books(
-    source: &SourceWithConfig,
-    keyword: &str,
-    genre: Option<&str>,
-) -> Result<Vec<SearchResult>, String> {
-    let fetcher = Fetcher::new();
-    let mut results = fetcher.search_books(source, keyword, genre).await?;
-    for result in &mut results {
+/// Tags listing results with the source they came from.
+fn tag_results(source: &SourceWithConfig, page: &mut ResultsPage) {
+    for result in &mut page.books {
         result.source_id = source.source.id.clone();
         result.source_name = source.source.name.clone();
     }
+}
+
+/// One page (from 1) of keyword search results on a single source.
+/// `filters` holds the user's choices for the source's search filters, by id;
+/// anything missing or invalid falls back to the filter's default.
+pub async fn search_books(
+    source: &SourceWithConfig,
+    keyword: &str,
+    filters: &FilterValues,
+    page: i32,
+) -> Result<ResultsPage, String> {
+    let mut results = Fetcher::new()
+        .search_books(source, keyword, filters, page)
+        .await?;
+    tag_results(source, &mut results);
+    Ok(results)
+}
+
+/// One page (from 1) of a source's browse listing, driven by its browse filters.
+pub async fn browse_books(
+    source: &SourceWithConfig,
+    filters: &FilterValues,
+    page: i32,
+) -> Result<ResultsPage, String> {
+    let mut results = Fetcher::new().browse_books(source, filters, page).await?;
+    tag_results(source, &mut results);
     Ok(results)
 }
 
 /// Search all installed sources that support search, in parallel.
 /// Sources without search configured, or the local library source, are skipped.
+/// Each source gets its first page with default filters.
 /// Partial failures are ignored as long as at least one source succeeds.
 pub async fn search_all_sources(
     sources: &[SourceWithConfig],
     keyword: &str,
-    genre: Option<&str>,
 ) -> Result<Vec<SearchResult>, String> {
     let keyword = keyword.to_string();
-    let genre = genre.map(|g| g.to_string());
 
     let searchable: Vec<SourceWithConfig> = sources
         .iter()
-        .filter(|s| s.source.id != "local" && s.config.search.is_some())
+        .filter(|s| s.source.id != "local" && s.config.supports(Capability::Search))
         .cloned()
         .collect();
 
@@ -386,9 +409,10 @@ pub async fn search_all_sources(
     let mut handles = Vec::with_capacity(searchable.len());
     for source in searchable {
         let keyword = keyword.clone();
-        let genre = genre.clone();
         handles.push(tokio::spawn(async move {
-            search_books(&source, &keyword, genre.as_deref()).await
+            search_books(&source, &keyword, &FilterValues::new(), 1)
+                .await
+                .map(|page| page.books)
         }));
     }
 
@@ -585,5 +609,42 @@ mod tests {
         let _sources = database.get_sources().await.unwrap();
         let novelfire = novelfire_source();
         let _result = get_discover_page(&novelfire).await.unwrap();
+    }
+
+    /// Hits novelfire.net: `cargo test -p book-core live_novelfire -- --ignored`
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn live_novelfire_browse_and_search() {
+        let source: SourceWithConfig = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../sources/novelfire/metadata.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        // Use this checkout's script, not an installed copy in the app data dir.
+        let mut source = source;
+        source.config.script_path =
+            Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../sources/novelfire/index.js").to_string());
+
+        let mut filters = FilterValues::new();
+        filters.insert("sort".into(), FilterValue::Text("rating-score-top".into()));
+        filters.insert("status".into(), FilterValue::Text("1".into()));
+        let page1 = browse_books(&source, &filters, 1).await.unwrap();
+        let page2 = browse_books(&source, &filters, 2).await.unwrap();
+        assert!(page1.books.len() >= 10, "{page1:?}");
+        assert!(page1.has_next_page);
+        assert_ne!(page1.books[0].id, page2.books[0].id, "page 2 repeats page 1");
+        assert!(page1.books.iter().all(|b| b.status.as_deref() == Some("Completed")));
+        assert!(page1.books.iter().all(|b| b.rating.is_some() && b.source_id == "novelfire"));
+        for b in page1.books.iter().take(5) {
+            println!("{:>4} {:<10} {:>5} ch  {}", b.rating.unwrap(), b.status.as_deref().unwrap_or(""), b.chapters_count, b.title);
+        }
+
+        let found = search_books(&source, "shadow slave", &FilterValues::new(), 1)
+            .await
+            .unwrap();
+        assert!(found.books.iter().any(|b| b.id == "shadow-slave"), "{found:?}");
     }
 }

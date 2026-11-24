@@ -20,10 +20,115 @@ pub struct SourceWithConfig {
     pub config: SourceConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct GenreInfo {
+// =========================================================================
+// 1b. Filters a source declares for its search and browse actions
+// =========================================================================
+
+/// One choice in a `select` or `multi_select` filter: `name` is shown,
+/// `value` is what the script receives.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct FilterOption {
     pub name: String,
     pub value: String,
+}
+
+/// A control the app draws for a search or browse action. The app knows
+/// nothing about what a filter means; it only renders it and hands the
+/// chosen value back to the script under `id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Filter {
+    pub id: String,
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: FilterKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FilterKind {
+    /// Pick one option. Without a `default` the first option is used.
+    Select {
+        options: Vec<FilterOption>,
+        #[serde(default)]
+        default: Option<String>,
+    },
+    /// Pick any number of options (genres, tags...).
+    MultiSelect {
+        options: Vec<FilterOption>,
+        #[serde(default)]
+        default: Vec<String>,
+    },
+    Toggle {
+        #[serde(default)]
+        default: bool,
+    },
+    Text {
+        #[serde(default)]
+        default: String,
+        #[serde(default)]
+        placeholder: Option<String>,
+    },
+}
+
+/// The value of one filter, as the script receives it: a string for
+/// `select` and `text`, an array of strings for `multi_select`, a boolean
+/// for `toggle`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum FilterValue {
+    Bool(bool),
+    Text(String),
+    List(Vec<String>),
+}
+
+/// Chosen filter values by filter id; passed to the script as a plain object.
+pub type FilterValues = std::collections::BTreeMap<String, FilterValue>;
+
+impl Filter {
+    pub fn default_value(&self) -> FilterValue {
+        match &self.kind {
+            FilterKind::Select { options, default } => FilterValue::Text(
+                default
+                    .clone()
+                    .or_else(|| options.first().map(|o| o.value.clone()))
+                    .unwrap_or_default(),
+            ),
+            FilterKind::MultiSelect { default, .. } => FilterValue::List(default.clone()),
+            FilterKind::Toggle { default } => FilterValue::Bool(*default),
+            FilterKind::Text { default, .. } => FilterValue::Text(default.clone()),
+        }
+    }
+
+    /// Whether `value` fits this filter: right shape, and only declared options.
+    fn accepts(&self, value: &FilterValue) -> bool {
+        let known = |options: &[FilterOption], v: &str| options.iter().any(|o| o.value == v);
+        match (&self.kind, value) {
+            (FilterKind::Select { options, .. }, FilterValue::Text(v)) => known(options, v),
+            (FilterKind::MultiSelect { options, .. }, FilterValue::List(vs)) => {
+                vs.iter().all(|v| known(options, v))
+            }
+            (FilterKind::Toggle { .. }, FilterValue::Bool(_)) => true,
+            (FilterKind::Text { .. }, FilterValue::Text(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Every declared filter with a value: the chosen one when it is valid,
+/// otherwise the filter's default. Unknown ids are dropped, so a script
+/// always receives exactly the filters it declared.
+pub fn resolve_filters(filters: &[Filter], chosen: &FilterValues) -> FilterValues {
+    filters
+        .iter()
+        .map(|f| {
+            let value = chosen
+                .get(&f.id)
+                .filter(|v| f.accepts(v))
+                .cloned()
+                .unwrap_or_else(|| f.default_value());
+            (f.id.clone(), value)
+        })
+        .collect()
 }
 
 // =========================================================================
@@ -162,7 +267,33 @@ pub struct Chapter {
 pub struct HomeSection {
     pub title: String,
     pub layout: SectionLayout,
-    pub books: Vec<String>,
+    /// Each entry is either a bare book id (`"some-book"`) or an object with
+    /// `id` and, ideally, `title` and `cover_url`. With a title the app shows the
+    /// card straight away instead of fetching the book's page first.
+    #[serde(deserialize_with = "deserialize_home_books")]
+    pub books: Vec<SearchResult>,
+}
+
+fn deserialize_home_books<'de, D>(deserializer: D) -> Result<Vec<SearchResult>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Id(String),
+        Book(SearchResult),
+    }
+    Ok(Vec::<Entry>::deserialize(deserializer)?
+        .into_iter()
+        .map(|entry| match entry {
+            Entry::Id(id) => SearchResult {
+                id,
+                ..Default::default()
+            },
+            Entry::Book(book) => book,
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -183,11 +314,27 @@ pub struct SearchResult {
     pub cover_url: String,
     #[serde(default)]
     pub chapters_count: i32,
+    /// Score out of 5, when the listing shows one.
+    #[serde(default)]
+    pub rating: Option<f32>,
+    /// e.g. "Ongoing" or "Completed", when the listing shows it.
+    #[serde(default)]
+    pub status: Option<String>,
     /// Filled by the Rust API after parsing; sources usually omit this.
     #[serde(default)]
     pub source_id: String,
     #[serde(default)]
     pub source_name: String,
+}
+
+/// One page of a search or browse listing.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ResultsPage {
+    #[serde(default)]
+    pub books: Vec<SearchResult>,
+    /// Whether asking for the next page would return more books.
+    #[serde(default)]
+    pub has_next_page: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,9 +478,47 @@ pub struct SourceConfig {
     pub chapter: ActionConfig,
     #[serde(default)]
     pub chapters_list: ActionConfig,
-    pub search: Option<ActionConfig>,
+    /// Keyword search. Absent when the source can't search.
     #[serde(default)]
-    pub genres: Vec<GenreInfo>,
+    pub search: Option<ListingConfig>,
+    /// Paginated listing driven only by filters (sort by rank, genre, status...).
+    /// Absent when the source has no such listing.
+    #[serde(default)]
+    pub browse: Option<ListingConfig>,
+}
+
+/// A listing action (search or browse) and the filters it understands.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ListingConfig {
+    #[serde(flatten)]
+    pub action: ActionConfig,
+    #[serde(default)]
+    pub filters: Vec<Filter>,
+}
+
+/// Something a source may or may not support; the app hides what's missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    Search,
+    Browse,
+}
+
+impl SourceConfig {
+    pub fn supports(&self, capability: Capability) -> bool {
+        match capability {
+            Capability::Search => self.search.is_some(),
+            Capability::Browse => self.browse.is_some(),
+        }
+    }
+
+    /// The filters a listing action declares; empty when the action is missing.
+    pub fn filters(&self, capability: Capability) -> &[Filter] {
+        let listing = match capability {
+            Capability::Search => self.search.as_ref(),
+            Capability::Browse => self.browse.as_ref(),
+        };
+        listing.map(|l| l.filters.as_slice()).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -402,5 +587,68 @@ impl Book {
 
     pub fn is_novel(&self) -> bool {
         matches!(self, Book::Novel(_))
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn filters() -> Vec<Filter> {
+        serde_json::from_str(
+            r#"[
+              {"id":"sort","name":"Sort","type":"select","default":"rank",
+               "options":[{"name":"New","value":"new"},{"name":"Rank","value":"rank"}]},
+              {"id":"status","name":"Status","type":"select",
+               "options":[{"name":"Any","value":""},{"name":"Done","value":"done"}]},
+              {"id":"genres","name":"Genres","type":"multi_select",
+               "options":[{"name":"Action","value":"1"},{"name":"Drama","value":"2"}]},
+              {"id":"nsfw","name":"Adult","type":"toggle"},
+              {"id":"author","name":"Author","type":"text","placeholder":"Name"}
+            ]"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn defaults_fill_every_declared_filter() {
+        let resolved = resolve_filters(&filters(), &FilterValues::new());
+        assert_eq!(
+            serde_json::to_string(&resolved).unwrap(),
+            r#"{"author":"","genres":[],"nsfw":false,"sort":"rank","status":""}"#
+        );
+    }
+
+    #[test]
+    fn invalid_or_unknown_choices_are_replaced_or_dropped() {
+        let mut chosen = FilterValues::new();
+        chosen.insert("sort".into(), FilterValue::Text("new".into()));
+        chosen.insert("status".into(), FilterValue::Text("bogus".into()));
+        chosen.insert("genres".into(), FilterValue::List(vec!["2".into()]));
+        chosen.insert("nsfw".into(), FilterValue::Text("yes".into()));
+        chosen.insert("unknown".into(), FilterValue::Bool(true));
+        let resolved = resolve_filters(&filters(), &chosen);
+        assert_eq!(
+            serde_json::to_string(&resolved).unwrap(),
+            r#"{"author":"","genres":["2"],"nsfw":false,"sort":"new","status":""}"#
+        );
+    }
+
+    #[test]
+    fn listing_config_round_trips_through_the_database_json() {
+        let config: SourceConfig = serde_json::from_str(
+            r#"{"script_path":"x.js","browse":{"fetch":{"engine":"js"},"parse":{"engine":"js"},
+                "filters":[{"id":"t","name":"T","type":"toggle","default":true}]}}"#,
+        )
+        .unwrap();
+        assert!(config.supports(Capability::Browse));
+        assert!(!config.supports(Capability::Search));
+        let again: SourceConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(again.filters(Capability::Browse), config.filters(Capability::Browse));
+        assert!(matches!(
+            again.browse.unwrap().action.fetch,
+            FetchMethod::Js
+        ));
     }
 }

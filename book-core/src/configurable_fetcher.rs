@@ -51,18 +51,19 @@ impl ConfigurableFetcher {
         .await
     }
 
-    pub async fn fetch_search(&self, keyword: &str, genre: Option<&str>) -> Result<String> {
-        let _search_config = self
-            .config
-            .search
-            .as_ref()
-            .ok_or_else(|| anyhow!("Search capability is not configured for this source"))?;
-
-        let keyword = keyword.to_string();
-        let genre_val = genre.unwrap_or("").to_string();
-
-        self.call_js_fetch("fetchSearch", move |func| func.call((keyword, genre_val)))
-            .await
+    /// Runs a listing fetch function (`fetchSearch` / `fetchBrowse`) and returns
+    /// the raw payload for the matching parse function.
+    pub async fn fetch_listing(
+        &self,
+        function_name: &'static str,
+        keyword: Option<String>,
+        filters_json: String,
+        page: i32,
+    ) -> Result<String> {
+        self.call_js_fetch(function_name, move |func| {
+            crate::fetcher::call_listing(func, keyword, &filters_json, page)
+        })
+        .await
     }
 
     /// Calls a one-step function (e.g. `getBookDetails`) that fetches *and* parses in a
@@ -105,14 +106,19 @@ impl ConfigurableFetcher {
         F: FnOnce(Function) -> Result<String, rquickjs::Error> + Send + 'static,
     {
         self.with_script(move |ctx| {
-            let func: Function = ctx.globals().get(function_name)?;
+            let Some(func) = ctx.globals().get::<_, Option<Function>>(function_name)? else {
+                return Err(rquickjs::Exception::throw_message(
+                    ctx,
+                    &format!("The source script doesn't define {function_name}()"),
+                ));
+            };
             call_op(func)
         })
         .await
     }
 
     /// Runs `op` on a blocking worker thread inside a fresh QuickJS context, with the
-    /// source script evaluated and the native helpers (`fetchUrl`, `sleep`) installed.
+    /// source script evaluated and the native helpers (`fetchUrl`, `sleep`, `parseHtml`) installed.
     async fn with_script<T, F>(&self, op: F) -> Result<T>
     where
         T: Send + 'static,
@@ -137,6 +143,7 @@ impl ConfigurableFetcher {
 
             ctx.with(|ctx| {
                 install_helpers(&ctx, client, handle)?;
+                crate::js_html::install(&ctx).map_err(|e| js_error(&ctx, e))?;
                 ctx.eval::<(), _>(script.as_bytes())
                     .and_then(|()| op(&ctx))
                     .map_err(|e| js_error(&ctx, e))

@@ -1,5 +1,5 @@
 use crate::models::{
-    HomeSection, ParsedBookDetails, ParsedChapter, ParsedChapterInfo, SearchResult, SourceConfig,
+    HomeSection, ParsedBookDetails, ParsedChapter, ParsedChapterInfo, ResultsPage, SourceConfig,
 };
 use anyhow::{anyhow, Context, Result};
 use rquickjs::{Function, Runtime, Value};
@@ -64,6 +64,8 @@ impl ConfigurableParser {
             .map_err(|e| anyhow!("Failed to create JS context: {e}"))?;
 
         ctx.with(|ctx| {
+            crate::js_html::install(&ctx)
+                .map_err(|e| anyhow!("Failed to install HTML helpers: {e}"))?;
             ctx.eval::<(), _>(script.as_bytes())
                 .map_err(|e| anyhow!("JS evaluation failed for script '{}': {e}", script_path))?;
 
@@ -107,8 +109,8 @@ impl ConfigurableParser {
         self.execute_js_parser("parseChapterContent", html)
     }
 
-    /// Parse search results using a JS function.
-    pub fn parse_search_results(&self, payload: &str) -> Result<Vec<SearchResult>> {
-        self.execute_js_parser("parseSearch", payload)
+    /// Parse one page of a search or browse listing (`parseSearch` / `parseBrowse`).
+    pub fn parse_listing(&self, function_name: &str, payload: &str) -> Result<ResultsPage> {
+        self.execute_js_parser(function_name, payload)
     }
 }

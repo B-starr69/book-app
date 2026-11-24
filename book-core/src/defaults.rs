@@ -1,7 +1,7 @@
 //! Default source configurations.
 
 use crate::models::{
-    ActionConfig, FetchMethod, ParseMethod, Source, SourceConfig, SourceWithConfig,
+    ActionConfig, FetchMethod, ListingConfig, ParseMethod, Source, SourceConfig, SourceWithConfig,
 };
 
 /// Get the default NovelFire source configuration.
@@ -35,11 +35,14 @@ fn novelfire_config() -> SourceConfig {
             fetch: FetchMethod::Js,
             parse: ParseMethod::Js,
         },
-        search: Some(ActionConfig {
-            fetch: FetchMethod::Js,
-            parse: ParseMethod::Js,
+        search: Some(ListingConfig {
+            action: ActionConfig {
+                fetch: FetchMethod::Js,
+                parse: ParseMethod::Js,
+            },
+            filters: vec![],
         }),
-        genres: vec![],
+        browse: None,
         chapters_list: ActionConfig {
             fetch: FetchMethod::Js,
             parse: ParseMethod::Js,

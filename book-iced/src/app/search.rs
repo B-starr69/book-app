@@ -1,6 +1,8 @@
 use iced::widget::{Image, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 
+use book_core::models::Capability;
+
 use crate::helpers::{bold_text, space_fill_x, space_y};
 use crate::theme;
 
@@ -20,7 +22,7 @@ impl MyApp {
                 let sources: Vec<_> = self
                     .sources
                     .iter()
-                    .filter(|s| s.source.id != "local" && s.config.search.is_some())
+                    .filter(|s| s.source.id != "local" && s.config.supports(Capability::Search))
                     .cloned()
                     .collect();
 
@@ -34,7 +36,7 @@ impl MyApp {
                 self.search_error = None;
                 let keyword = self.search_keyword.clone();
                 Task::perform(
-                    async move { book_core::api::search_all_sources(&sources, &keyword, None).await },
+                    async move { book_core::api::search_all_sources(&sources, &keyword).await },
                     Message::SearchResultsLoaded,
                 )
             }
@@ -62,7 +64,7 @@ impl MyApp {
         let searchable_count = self
             .sources
             .iter()
-            .filter(|s| s.source.id != "local" && s.config.search.is_some())
+            .filter(|s| s.source.id != "local" && s.config.supports(Capability::Search))
             .count();
 
         let title_row = row![
@@ -150,7 +152,7 @@ impl MyApp {
             .align_y(Alignment::Center)
             .into()
         } else if let Some(results) = &self.search_results {
-            self.render_search_results_list(results, is_mobile, true)
+            self.render_search_results_list(results, is_mobile, true, None)
         } else {
             container(
                 column![
@@ -188,6 +190,8 @@ impl MyApp {
         results: &'a [book_core::SearchResult],
         is_mobile: bool,
         show_source: bool,
+        // Shown after the last result: "Load more", or a loading / error note.
+        footer: Option<Element<'a, Message>>,
     ) -> Element<'a, Message> {
         if results.is_empty() {
             return container(
@@ -198,7 +202,7 @@ impl MyApp {
                         .size(16)
                         .color(theme::TEXT_SLATE_50),
                     space_y(4.0),
-                    text("Try a different keyword.")
+                    text("Try a different keyword or filters.")
                         .size(13)
                         .color(theme::TEXT_SLATE_400),
                 ]
@@ -212,7 +216,11 @@ impl MyApp {
         }
 
         let count_header = row![
-            bold_text(format!("Found {} results", results.len()))
+            bold_text(format!(
+                "{} result{}",
+                results.len(),
+                if results.len() == 1 { "" } else { "s" }
+            ))
                 .size(14)
                 .color(theme::TEXT_SLATE_300),
         ];
@@ -330,6 +338,17 @@ impl MyApp {
                         .into(),
                 );
             }
+            if let Some(rating) = result.rating.filter(|r| *r > 0.0) {
+                meta_items.push(
+                    text(format!("★ {rating:.1}"))
+                        .size(11)
+                        .color(theme::STAR_AMBER)
+                        .into(),
+                );
+            }
+            if let Some(status) = result.status.as_deref().filter(|s| !s.is_empty()) {
+                meta_items.push(text(status).size(11).color(theme::TEXT_SLATE_400).into());
+            }
 
             let book_info = column![
                 bold_text(title)
@@ -374,6 +393,15 @@ impl MyApp {
                 });
 
             results_col = results_col.push(result_btn);
+        }
+
+        if let Some(footer) = footer {
+            results_col = results_col.push(
+                container(footer)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .padding(8),
+            );
         }
 
         scrollable(results_col).into()
