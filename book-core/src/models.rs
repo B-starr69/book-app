@@ -245,6 +245,9 @@ pub struct WebNovel {
     /// A series page: `chapters` lists its volumes, each a book of its own.
     #[serde(default)]
     pub is_series: bool,
+    /// Chapters found by an update check since the book was last opened.
+    #[serde(default)]
+    pub new_chapters: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -507,6 +510,24 @@ pub struct SourceConfig {
     /// Absent when the source has no such listing.
     #[serde(default)]
     pub browse: Option<ListingConfig>,
+    /// How fast the app may send requests to this source. Unlimited when absent.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimit>,
+}
+
+/// At most `requests` requests every `per_seconds` seconds, evenly spaced.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RateLimit {
+    pub requests: u32,
+    pub per_seconds: f32,
+}
+
+impl RateLimit {
+    /// Gap between two requests; `None` for a limit that limits nothing.
+    pub fn interval(&self) -> Option<std::time::Duration> {
+        (self.requests > 0 && self.per_seconds > 0.0)
+            .then(|| std::time::Duration::from_secs_f32(self.per_seconds / self.requests as f32))
+    }
 }
 
 /// A listing action (search or browse) and the filters it understands.

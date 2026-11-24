@@ -177,6 +177,66 @@ pub async fn get_book(
     Ok(book)
 }
 
+/// What an update check found for one book.
+#[derive(Debug, Clone)]
+pub struct ChapterUpdate {
+    pub book_id: String,
+    pub source_id: String,
+    pub chapters_count: i32,
+    /// Chapters new since the book was last opened, including earlier checks.
+    pub new_chapters: i32,
+    /// Chapters this check found.
+    pub found: i32,
+}
+
+/// Checks a saved web novel for new chapters with one details request, and
+/// records the new chapter count; opening the book then fetches the chapters.
+pub async fn check_for_new_chapters(
+    db: &Database,
+    source: &SourceWithConfig,
+    book_id: &str,
+) -> Result<ChapterUpdate, String> {
+    let source_id = &source.source.id;
+    let Some(Book::WebNovel(cached)) = db
+        .get_book(book_id, source_id)
+        .await
+        .map_err(|e| format!("Failed to read the book: {e}"))?
+    else {
+        return Err(format!("{book_id} isn't a saved web novel"));
+    };
+    let details = Fetcher::new()
+        .get_book_details(source, book_id.to_string())
+        .await?;
+
+    // A page that shows no count (0) tells us nothing; never count chapters as removed.
+    let known = cached.chapters_count.max(cached.chapters.len() as i32);
+    let found = if known > 0 { (details.chapters_count - known).max(0) } else { 0 };
+    let chapters_count = known.max(details.chapters_count);
+    let new_chapters = cached.new_chapters + found;
+    if found > 0 || chapters_count != cached.chapters_count {
+        db.set_chapter_update(book_id, source_id, chapters_count, new_chapters)
+            .await
+            .map_err(|e| format!("Failed to save the update: {e}"))?;
+    }
+    Ok(ChapterUpdate {
+        book_id: book_id.to_string(),
+        source_id: source_id.clone(),
+        chapters_count,
+        new_chapters,
+        found,
+    })
+}
+
+/// Clears a book's "new chapters" badge once it has been opened.
+pub async fn mark_new_chapters_seen(
+    db: &Database,
+    book: &WebNovel,
+) -> Result<(), String> {
+    db.set_chapter_update(&book.base.id, &book.base.source_id, book.chapters_count, 0)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Get chapter content.
 /// Checks the disk HTML cache first; if not found, fetches from web, caches, and returns.
 pub async fn get_chapter_content(
@@ -299,6 +359,13 @@ fn preserve_user_state(book: &mut Book, cached: &Book) {
         }
         (Book::WebNovel(webnovel), Book::WebNovel(cached_webnovel)) => {
             webnovel.chapters_path = cached_webnovel.chapters_path.clone();
+            // A refresh that finds more chapters counts them as new, like an update check.
+            let added = if cached_webnovel.chapters_count > 0 {
+                (webnovel.chapters_count - cached_webnovel.chapters_count).max(0)
+            } else {
+                0
+            };
+            webnovel.new_chapters = cached_webnovel.new_chapters + added;
             webnovel.volume = cached_webnovel.volume.clone();
             for chapter in &mut webnovel.chapters {
                 if let Some(cached_chap) =
@@ -540,6 +607,7 @@ fn build_book(
                 details.chapters_count
             },
             chapters_path: String::new(),
+            new_chapters: 0,
             volume: Volume {
                 id: book_id.to_string(),
                 source_id,
@@ -594,6 +662,67 @@ mod tests {
         };
         assert_eq!(novel.file_path.as_deref(), Some("new.epub"));
         assert_eq!(novel.chapters[0].last_read, 100);
+    }
+
+    #[test]
+    fn refresh_counts_newly_listed_chapters() {
+        let webnovel = |chapters_count, new_chapters| {
+            Book::WebNovel(WebNovel {
+                chapters_count,
+                new_chapters,
+                ..WebNovel::default()
+            })
+        };
+        let new_after = |cached: Book, mut refreshed: Book| {
+            preserve_user_state(&mut refreshed, &cached);
+            match refreshed {
+                Book::WebNovel(wn) => wn.new_chapters,
+                _ => unreachable!(),
+            }
+        };
+        // 10 -> 13 chapters on top of 2 already unseen.
+        assert_eq!(new_after(webnovel(10, 2), webnovel(13, 0)), 5);
+        // A page that lost its count doesn't remove the badge.
+        assert_eq!(new_after(webnovel(10, 2), webnovel(0, 0)), 2);
+        // A book never counted before: everything is "new", which would be noise.
+        assert_eq!(new_after(webnovel(0, 0), webnovel(300, 0)), 0);
+    }
+
+    #[tokio::test]
+    async fn chapter_update_is_saved_and_cleared() {
+        let path = "chapter-update-test.db";
+        let _ = std::fs::remove_file(path);
+        let db = Database::new(DatabaseMode::Local {
+            path: path.to_string(),
+        })
+        .await
+        .unwrap();
+        let book = WebNovel {
+            base: BaseBook {
+                id: "wn".into(),
+                source_id: "local".into(),
+                title: "WN".into(),
+                ..BaseBook::default()
+            },
+            chapters_count: 10,
+            ..WebNovel::default()
+        };
+        db.save_book(&Book::WebNovel(book.clone())).await.unwrap();
+
+        db.set_chapter_update("wn", "local", 14, 4).await.unwrap();
+        let Some(Book::WebNovel(saved)) = db.get_book("wn", "local").await.unwrap() else {
+            panic!("web novel not saved");
+        };
+        assert_eq!((saved.chapters_count, saved.new_chapters), (14, 4));
+
+        mark_new_chapters_seen(&db, &saved).await.unwrap();
+        let Some(Book::WebNovel(seen)) = db.get_book("wn", "local").await.unwrap() else {
+            panic!("web novel lost");
+        };
+        assert_eq!((seen.chapters_count, seen.new_chapters), (14, 0));
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 
     use super::*;
@@ -666,5 +795,39 @@ mod tests {
             .collect();
         println!("sections with See more: {presets:?}");
         assert!(presets.contains(&"Completed Stories"), "{presets:?}");
+
+        // Update check: a saved copy that knows 10 chapters finds the rest.
+        let path = "live-update-check.db";
+        let _ = std::fs::remove_file(path);
+        let db = Database::new(DatabaseMode::Local { path: path.to_string() }).await.unwrap();
+        db.save_source_with_repo(&source, None).await.unwrap();
+        let book = Book::WebNovel(WebNovel {
+            base: BaseBook {
+                id: "shadow-slave".into(),
+                source_id: "novelfire".into(),
+                title: "Shadow Slave".into(),
+                ..BaseBook::default()
+            },
+            chapters_count: 10,
+            ..WebNovel::default()
+        });
+        db.save_book(&book).await.unwrap();
+        let update = check_for_new_chapters(&db, &source, "shadow-slave").await.unwrap();
+        println!("update check: {update:?}");
+        assert!(update.found > 3000 && update.new_chapters == update.found, "{update:?}");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+
+        // Pacing: novelfire declares 3 requests per second, so 7 requests can't finish in under 2s.
+        let started = std::time::Instant::now();
+        for page in 1..=7 {
+            Fetcher::new()
+                .get_chapter_list(&source, "shadow-slave", page)
+                .await
+                .unwrap();
+        }
+        let took = started.elapsed();
+        println!("7 chapter pages took {took:?}");
+        assert!(took >= std::time::Duration::from_millis(1900), "{took:?}");
     }
 }

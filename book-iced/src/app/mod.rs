@@ -114,6 +114,10 @@ pub enum Message {
     DiscoverBookFetched(u64, String, Result<Book, String>),
     /// `(source_id, books)`
     FreshCachedBooksLoaded(String, Result<Vec<Book>, String>),
+    /// Check every web novel in the library for new chapters.
+    CheckForUpdates,
+    /// `(check generation, book title, result)`
+    BookChecked(u64, String, Result<book_core::api::ChapterUpdate, String>),
     ToggleLibraryStatus(String, String, bool),
     LibraryStatusUpdated(String, String, bool, Result<(), String>),
     LoadChapter(String, String, bool),
@@ -163,6 +167,12 @@ pub struct MyApp {
     pub discover_sections: Vec<HomeSection>,
     pub books: Vec<Book>,
     pub is_loading_library: bool,
+    /// The library update check in progress, if any.
+    pub update_check: Option<library::UpdateCheck>,
+    /// Bumped per check so results from an earlier one are ignored.
+    pub update_generation: u64,
+    /// How the last update check went, shown under the library header.
+    pub update_summary: Option<String>,
     pub is_loading_discover: bool,
     pub database: Option<Arc<Database>>,
     pub database_error: Option<String>,
@@ -260,6 +270,9 @@ impl MyApp {
             active_tab: Tab::Library,
             books: Vec::new(),
             is_loading_library: false,
+            update_check: None,
+            update_generation: 0,
+            update_summary: None,
             is_loading_discover: false,
             discover_sections: Vec::new(),
             github_url: String::new(),
@@ -380,7 +393,9 @@ impl MyApp {
             | Message::BookRefreshed(..)
             | Message::ChaptersPageFetched(..)
             | Message::ForceSyncBook(..)
-            | Message::ToggleBookMenu) => self.update_library(m),
+            | Message::ToggleBookMenu
+            | Message::CheckForUpdates
+            | Message::BookChecked(..)) => self.update_library(m),
             m @ (Message::LoadDiscoverData
             | Message::DiscoverDataLoaded(..)
             | Message::FreshCachedBooksLoaded(..)

@@ -11,6 +11,18 @@ use crate::theme;
 
 use super::{Message, MyApp, Tab, same_book};
 
+/// A library update check in progress: books still to check, one at a time.
+#[derive(Debug, Default)]
+pub struct UpdateCheck {
+    /// `(source_id, book_id)` of the books not checked yet.
+    pub queue: Vec<(String, String)>,
+    pub total: usize,
+    /// Books that turned out to have new chapters.
+    pub updated: usize,
+    /// Titles of the books whose check failed.
+    pub failed: Vec<String>,
+}
+
 /// A refresh was read from the database before its network fetch, so chapters read since
 /// then are newer in memory.
 fn keep_newer_progress(incoming: &mut Book, current: &Book) {
@@ -38,9 +50,11 @@ impl MyApp {
         else {
             return Task::none();
         };
+        // Sources with a declared rate limit are paced by the core already.
+        let delay = if source.config.rate_limit.is_some() { 0 } else { 500 };
         Task::perform(
             async move {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                 let res = book_core::api::sync_chapters_page(&db, &source, &book_id, page).await;
                 Message::ChaptersPageFetched(book_id, source_id, page, res)
             },
@@ -219,6 +233,59 @@ impl MyApp {
                     }
                 }
                 Task::none()
+            }
+            Message::CheckForUpdates => {
+                if self.update_check.is_some() {
+                    return Task::none();
+                }
+                let queue: Vec<(String, String)> = self
+                    .books
+                    .iter()
+                    .filter(|b| b.base().in_library && !b.is_series())
+                    .filter_map(|b| match b {
+                        Book::WebNovel(wn) => Some((wn.base.source_id.clone(), wn.base.id.clone())),
+                        Book::Novel(_) => None,
+                    })
+                    .filter(|(source_id, _)| self.sources.iter().any(|s| &s.source.id == source_id))
+                    .collect();
+                if queue.is_empty() {
+                    self.update_summary = Some("No web novels in your library to check.".into());
+                    return Task::none();
+                }
+                self.update_generation += 1;
+                self.update_summary = None;
+                self.update_check = Some(UpdateCheck {
+                    total: queue.len(),
+                    queue,
+                    ..UpdateCheck::default()
+                });
+                self.check_next_book()
+            }
+            Message::BookChecked(generation, title, result) => {
+                if generation != self.update_generation {
+                    return Task::none();
+                }
+                let Some(check) = self.update_check.as_mut() else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(update) => {
+                        if update.found > 0 {
+                            check.updated += 1;
+                        }
+                        if let Some(Book::WebNovel(wn)) = self.books.iter_mut().find(|b| {
+                            b.id() == update.book_id && b.source_id() == update.source_id
+                        }) {
+                            wn.chapters_count = update.chapters_count;
+                            wn.new_chapters = update.new_chapters;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Update check failed for {title}: {err}");
+                        check.failed.push(title);
+                    }
+                }
+                self.check_next_book()
             }
             Message::ToggleLibraryStatus(book_id, source_id, in_library) => {
                 let db = match &self.database {
@@ -419,6 +486,7 @@ impl MyApp {
                 left: 12.0
             })
         ]
+        .push(self.update_check_button())
         .spacing(10)
         .align_y(Alignment::Center)
         .width(Length::Fill);
@@ -686,7 +754,14 @@ impl MyApp {
             scrollable(books_col).into()
         };
 
-        column![title_row, space_y(15.0), content]
+        let summary = self
+            .update_summary
+            .as_deref()
+            .map(|s| text(s).size(12).color(theme::TEXT_SLATE_400));
+        column![title_row]
+            .push(summary)
+            .push(space_y(15.0))
+            .push(content)
             .spacing(5)
             .width(Length::Fill)
             .into()
@@ -705,14 +780,111 @@ impl MyApp {
             return Task::none();
         }
         self.keep_parent_series_for(&book);
+        // Opening the book is seeing its new chapters.
+        let mut clear_badge = Task::none();
+        if let Book::WebNovel(webnovel) = &mut book
+            && webnovel.new_chapters > 0
+        {
+            webnovel.new_chapters = 0;
+            if let Some(db) = self.database.clone() {
+                let seen = webnovel.clone();
+                clear_badge = Task::perform(
+                    async move { book_core::api::mark_new_chapters_seen(&db, &seen).await },
+                    |res| {
+                        if let Err(err) = res {
+                            eprintln!("Failed to clear new chapters: {err}");
+                        }
+                        Message::DatabaseUpdated
+                    },
+                );
+            }
+        }
         self.update_library_copy(book.clone());
         self.viewed_book = Some(book.clone());
+        Task::batch([clear_badge, self.load_missing_chapters(&book)])
+    }
 
-        if matches!(book, Book::Novel(ref novel) if novel.file_path.is_some()) {
+    /// "Check for updates", or the check's progress while it runs.
+    fn update_check_button(&self) -> Element<'_, Message> {
+        let label = match &self.update_check {
+            Some(check) => format!(
+                "Checking {}/{}...",
+                check.total - check.queue.len(),
+                check.total
+            ),
+            None => "Check for updates".to_string(),
+        };
+        button(bold_text(label).size(12).color(theme::TEXT_SLATE_50))
+            .on_press_maybe(self.update_check.is_none().then_some(Message::CheckForUpdates))
+            .padding([7, 12])
+            .style(|_, status| button::Style {
+                background: Some(iced::Background::Color(match status {
+                    button::Status::Hovered => theme::BG_SLATE_750,
+                    _ => theme::BG_SLATE_800,
+                })),
+                text_color: theme::TEXT_SLATE_50,
+                border: iced::Border {
+                    color: theme::BORDER_SLATE_700,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    /// Checks the next queued book, or finishes the check with a summary.
+    fn check_next_book(&mut self) -> Task<Message> {
+        let Some(check) = self.update_check.as_mut() else {
+            return Task::none();
+        };
+        let Some((source_id, book_id)) = check.queue.pop() else {
+            let mut summary = match check.updated {
+                0 => "No new chapters.".to_string(),
+                1 => "1 book has new chapters.".to_string(),
+                n => format!("{n} books have new chapters."),
+            };
+            if !check.failed.is_empty() {
+                summary.push_str(&format!(" Couldn't check: {}.", check.failed.join(", ")));
+            }
+            self.update_summary = Some(summary);
+            self.update_check = None;
+            return Task::none();
+        };
+        let (Some(db), Some(source)) = (
+            self.database.clone(),
+            self.sources.iter().find(|s| s.source.id == source_id).cloned(),
+        ) else {
+            return Task::done(Message::BookChecked(
+                self.update_generation,
+                book_id,
+                Err("source or database missing".into()),
+            ));
+        };
+        let title = self
+            .books
+            .iter()
+            .find(|b| b.id() == book_id && b.source_id() == source_id)
+            .map(|b| b.base().title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| book_id.clone());
+        let generation = self.update_generation;
+        Task::perform(
+            async move {
+                let res = book_core::api::check_for_new_chapters(&db, &source, &book_id).await;
+                Message::BookChecked(generation, title, res)
+            },
+            |msg| msg,
+        )
+    }
+
+    /// Fetches the chapter pages a web novel's count says are missing.
+    fn load_missing_chapters(&self, book: &Book) -> Task<Message> {
+        if matches!(book, Book::Novel(novel) if novel.file_path.is_some()) {
             return Task::none();
         }
 
-        if let Book::WebNovel(ref webnovel) = book {
+        if let Book::WebNovel(webnovel) = book {
             let total_count = webnovel.chapters_count as usize;
             let current_count = webnovel.chapters.len();
             if current_count < total_count {

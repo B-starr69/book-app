@@ -175,6 +175,13 @@ impl Database {
                 .execute_batch("ALTER TABLE novels ADD COLUMN download_url TEXT;")
                 .await?;
         }
+        if !self.column_exists("webnovels", "new_chapters").await? {
+            self.conn
+                .execute_batch(
+                    "ALTER TABLE webnovels ADD COLUMN new_chapters INTEGER NOT NULL DEFAULT 0;",
+                )
+                .await?;
+        }
         if !self.column_exists("books", "extra").await? {
             self.conn
                 .execute_batch("ALTER TABLE books ADD COLUMN extra TEXT;")
@@ -482,6 +489,7 @@ impl Database {
                 volume,
                 chapters: Vec::new(),
                 is_series: row.get::<Option<bool>>(22)?.unwrap_or(false),
+                new_chapters: row.get::<Option<i64>>(24)?.unwrap_or(0) as i32,
             }))
         }
     }
@@ -548,7 +556,7 @@ impl Database {
                     v.series_id, v.title AS volume_title, v.number AS volume_number,
                     v.id AS volume_id, s.title AS series_title,
                     n.download_url, COALESCE(w.is_series, 0) AS is_series,
-                    b.extra
+                    b.extra, COALESCE(w.new_chapters, 0) AS new_chapters
              FROM books b
              LEFT JOIN novels n ON n.source_id = b.source_id AND n.book_id = b.id
              LEFT JOIN webnovels w ON w.source_id = b.source_id AND w.book_id = b.id
@@ -561,6 +569,25 @@ impl Database {
     // ------------------------------------------------------------------
     // Books — public API
     // ------------------------------------------------------------------
+
+    /// Records an update check's result: the source's chapter count, and how
+    /// many chapters are new since the book was last opened (0 clears the badge).
+    pub async fn set_chapter_update(
+        &self,
+        book_id: &str,
+        source_id: &str,
+        chapters_count: i32,
+        new_chapters: i32,
+    ) -> Result<(), libsql::Error> {
+        self.conn
+            .execute(
+                "UPDATE webnovels SET chapters_count = ?3, new_chapters = ?4
+                 WHERE book_id = ?1 AND source_id = ?2",
+                params![book_id, source_id, chapters_count as i64, new_chapters as i64],
+            )
+            .await?;
+        Ok(())
+    }
 
     /// Reading progress only moves forward here: a book being re-synced was read from the
     /// cache before its network fetch, so its copy may be older than what's in the database.
@@ -688,13 +715,14 @@ impl Database {
                     let _ = std::fs::create_dir_all(&chapters_path);
 
                     self.conn.execute(
-                        "INSERT OR REPLACE INTO webnovels (book_id, source_id, chapters_count, chapters_path, is_series) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        "INSERT OR REPLACE INTO webnovels (book_id, source_id, chapters_count, chapters_path, is_series, new_chapters) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                         params![
                             webnovel.base.id.clone(),
                             webnovel.base.source_id.clone(),
                             webnovel.chapters_count as i64,
                             chapters_path.clone(),
-                            webnovel.is_series
+                            webnovel.is_series,
+                            webnovel.new_chapters as i64
                         ],
                     ).await?;
 

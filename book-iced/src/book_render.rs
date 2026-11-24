@@ -478,13 +478,19 @@ impl RenderIcedBook<Message> for WebNovel {
                     .size(11)
                     .color(theme::STAR_AMBER),
                 space_fill_x(),
-                text(if self.is_series {
-                    format!("{} vol", self.chapters_count)
+                if self.new_chapters > 0 {
+                    bold_text(format!("+{} new", self.new_chapters))
+                        .size(11)
+                        .color(theme::SUCCESS_GREEN)
                 } else {
-                    format!("{} ch", self.chapters_count)
-                })
-                .size(11)
-                .color(theme::TEXT_SLATE_400),
+                    text(if self.is_series {
+                        format!("{} vol", self.chapters_count)
+                    } else {
+                        format!("{} ch", self.chapters_count)
+                    })
+                    .size(11)
+                    .color(theme::TEXT_SLATE_400)
+                },
             ]
             .width(Length::Fixed(card_w))
             .align_y(Alignment::Center),

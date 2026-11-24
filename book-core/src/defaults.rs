@@ -43,6 +43,7 @@ fn novelfire_config() -> SourceConfig {
             filters: vec![],
         }),
         browse: None,
+        rate_limit: None,
         chapters_list: ActionConfig {
             fetch: FetchMethod::Js,
             parse: ParseMethod::Js,

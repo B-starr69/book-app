@@ -10,6 +10,7 @@ pub mod importer;
 mod js_html;
 pub mod models;
 pub mod platform;
+pub mod rate_limit;
 pub mod secrets;
 pub mod storage;
 pub use configurable_parser::ConfigurableParser;

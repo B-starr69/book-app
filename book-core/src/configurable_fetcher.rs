@@ -129,6 +129,7 @@ impl ConfigurableFetcher {
         let script_path = self.config.script_path.clone();
         let client = self.client.clone();
         let handle = tokio::runtime::Handle::current();
+        let rate_limit = self.config.rate_limit.clone();
 
         // Move the CPU-heavy QuickJS execution entirely to a blocking worker thread
         tokio::task::spawn_blocking(move || {
@@ -142,7 +143,7 @@ impl ConfigurableFetcher {
             let ctx = Context::full(&rt)?;
 
             ctx.with(|ctx| {
-                install_helpers(&ctx, client, handle)?;
+                install_helpers(&ctx, client, handle, source_id, rate_limit)?;
                 crate::js_html::install(&ctx).map_err(|e| js_error(&ctx, e))?;
                 ctx.eval::<(), _>(script.as_bytes())
                     .and_then(|()| op(&ctx))
@@ -159,26 +160,20 @@ fn install_helpers(
     ctx: &Ctx<'_>,
     client: reqwest::Client,
     handle: tokio::runtime::Handle,
+    source_id: String,
+    rate_limit: Option<crate::models::RateLimit>,
 ) -> Result<()> {
     let globals = ctx.globals();
 
-    // fetchUrl(url) -> response body; throws on network errors and HTTP error statuses
+    // fetchUrl(url) -> response body; throws on network errors and HTTP error statuses.
+    // Paced by the source's rate limit; a 429 is retried after the delay it asks for.
     globals.set(
         "fetchUrl",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'_>, url: String| -> Result<String, rquickjs::Error> {
-                let client = client.clone();
                 log::debug!("fetchUrl {url}");
-                let body = handle.block_on(async move {
-                    client
-                        .get(&url)
-                        .send()
-                        .await
-                        .and_then(|r| r.error_for_status())?
-                        .text()
-                        .await
-                });
+                let body = fetch_paced(&client, &handle, &source_id, rate_limit.as_ref(), &url);
                 // Throw a plain JS Error so scripts (and the UI) see the real reason.
                 body.map_err(|e| {
                     rquickjs::Exception::throw_message(&ctx, &format!("Request failed: {e}"))
@@ -195,6 +190,44 @@ fn install_helpers(
         })?,
     )?;
     Ok(())
+}
+
+/// Most 429s retried for one request, and the longest wait honoured per retry.
+const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+const MAX_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// GETs `url` once the source's next request slot comes up, retrying when the
+/// site answers 429. Blocks the calling (script) thread while it waits.
+fn fetch_paced(
+    client: &reqwest::Client,
+    handle: &tokio::runtime::Handle,
+    source_id: &str,
+    rate_limit: Option<&crate::models::RateLimit>,
+    url: &str,
+) -> reqwest::Result<String> {
+    let mut attempt = 0;
+    loop {
+        std::thread::sleep(crate::rate_limit::reserve(source_id, rate_limit));
+        let response = handle.block_on(client.get(url).send())?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+            && attempt < MAX_RATE_LIMIT_RETRIES
+        {
+            attempt += 1;
+            let asked = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(std::time::Duration::from_secs);
+            let wait = asked
+                .unwrap_or(std::time::Duration::from_secs(2u64.pow(attempt)))
+                .min(MAX_RETRY_WAIT);
+            log::warn!("{source_id} rate limited us; retrying {url} in {wait:?}");
+            crate::rate_limit::back_off(source_id, wait);
+            continue;
+        }
+        return handle.block_on(response.error_for_status()?.text());
+    }
 }
 
 /// Turns a QuickJS error into one carrying the script's own message when it threw.
