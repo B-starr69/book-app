@@ -559,6 +559,9 @@ impl MyApp {
             .into()
         } else {
             let source_id = self.selected_source().map(|s| s.source.id.as_str());
+            let can_browse_sections = self
+                .selected_source()
+                .is_some_and(|s| s.config.supports(Capability::Browse));
             let sections_col = column(self.discover_sections.iter().map(|section| {
                 let books_row = row(section.books.iter().map(|item| {
                     let book_name = &item.id;
@@ -650,6 +653,19 @@ impl MyApp {
                             .size(12)
                             .color(theme::TEXT_SLATE_400),
                     ]
+                    .push(
+                        section
+                            .browse
+                            .clone()
+                            .filter(|_| can_browse_sections)
+                            .map(|filters| {
+                                super::listing::secondary_button(
+                                    "See more",
+                                    Message::BrowseSection(filters),
+                                )
+                            }),
+                    )
+                    .spacing(10)
                     .align_y(Alignment::Center)
                     .width(Length::Fill),
                     space_y(8.0),

@@ -76,6 +76,8 @@ pub enum Message {
     ClearDiscoverSearch,
     /// Start (or restart, after changing filters) the selected source's browse listing.
     OpenBrowse,
+    /// "See more" on a home section: browse with the section's own filters.
+    BrowseSection(FilterValues),
     ToggleFilterPanel,
     /// `(listing, filter id, value)`
     SetFilter(Capability, String, FilterValue),
@@ -389,6 +391,7 @@ impl MyApp {
             | Message::TriggerDiscoverSearch
             | Message::ClearDiscoverSearch) => self.update_discover(m),
             m @ (Message::OpenBrowse
+            | Message::BrowseSection(..)
             | Message::ToggleFilterPanel
             | Message::SetFilter(..)
             | Message::ToggleFilterOption(..)

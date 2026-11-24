@@ -156,6 +156,12 @@ impl MyApp {
                 self.show_filter_panel = false;
                 self.start_listing(Capability::Browse, String::new())
             }
+            Message::BrowseSection(filters) => {
+                // The section's filters replace the user's; the filter sheet shows them.
+                self.browse_filters = filters;
+                self.show_filter_panel = false;
+                self.start_listing(Capability::Browse, String::new())
+            }
             Message::ToggleFilterPanel => {
                 self.show_filter_panel = !self.show_filter_panel;
                 Task::none()

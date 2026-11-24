@@ -32,6 +32,24 @@ fn pill<'a>(content: impl Into<Element<'a, Message>>, bg: iced::Color) -> Elemen
         .into()
 }
 
+/// The source's extra facts about a book (views, rank...), as "Label value" pairs
+/// that wrap onto more lines when needed.
+fn extra_info(extra: &[book_core::models::InfoField]) -> Element<'_, Message> {
+    row(extra.iter().map(|field| {
+        row![
+            text(&field.label).size(11).color(theme::TEXT_SLATE_500),
+            bold_text(&field.value).size(12).color(theme::TEXT_SLATE_200),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .into()
+    }))
+    .spacing(16)
+    .wrap()
+    .vertical_spacing(4)
+    .into()
+}
+
 impl RenderIcedBook<Message> for Novel {
     fn render_card(&self, is_mobile: bool) -> Element<'_, Message> {
         let (card_w, cover_h) = if is_mobile {
@@ -323,6 +341,8 @@ impl RenderIcedBook<Message> for Novel {
             meta_badges,
             space_y(8.0),
             genre_chips,
+            space_y(6.0),
+            extra_info(&self.base.extra),
             space_y(12.0),
             library_btn,
         ]
@@ -880,6 +900,8 @@ impl RenderIcedBook<Message> for WebNovel {
             meta_badges,
             space_y(8.0),
             genre_chips,
+            space_y(6.0),
+            extra_info(&self.base.extra),
             space_y(12.0),
             action_row,
         ]

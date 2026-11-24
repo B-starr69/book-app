@@ -500,6 +500,7 @@ fn build_book(
         rating: details.rating,
         status: details.status,
         genres: details.genres,
+        extra: details.extra,
         summary: details.summary,
         in_library: false,
         last_synced: Some(chrono::Utc::now().timestamp()),
@@ -646,5 +647,24 @@ mod tests {
             .await
             .unwrap();
         assert!(found.books.iter().any(|b| b.id == "shadow-slave"), "{found:?}");
+
+        let details = Fetcher::new()
+            .get_book_details(&source, "shadow-slave".to_string())
+            .await
+            .unwrap();
+        println!("{:?}", details.extra);
+        let labels: Vec<_> = details.extra.iter().map(|f| f.label.as_str()).collect();
+        for label in ["Rank", "Views", "Bookmarked", "Reviews", "Latest", "Updated"] {
+            assert!(labels.contains(&label), "{label} missing from {labels:?}");
+        }
+
+        let home = get_discover_page(&source).await.unwrap();
+        let presets: Vec<_> = home
+            .iter()
+            .filter(|s| s.browse.is_some())
+            .map(|s| s.title.as_str())
+            .collect();
+        println!("sections with See more: {presets:?}");
+        assert!(presets.contains(&"Completed Stories"), "{presets:?}");
     }
 }

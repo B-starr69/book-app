@@ -20,6 +20,14 @@ pub struct SourceWithConfig {
     pub config: SourceConfig,
 }
 
+/// A labelled fact a source wants shown, e.g. `{"label": "Views", "value": "75.7M"}`.
+/// The app displays these as they are, without interpreting them.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct InfoField {
+    pub label: String,
+    pub value: String,
+}
+
 // =========================================================================
 // 1b. Filters a source declares for its search and browse actions
 // =========================================================================
@@ -163,6 +171,9 @@ pub struct BaseBook {
     pub summary: String,
     pub rating: f32,
     pub genres: Vec<String>,
+    /// Source-specific facts shown on the book page (views, rank, ...).
+    #[serde(default)]
+    pub extra: Vec<InfoField>,
     pub in_library: bool,
     pub last_synced: Option<i64>, // Optional: None for local books
     pub last_read_timestamp: i64,
@@ -272,6 +283,10 @@ pub struct HomeSection {
     /// card straight away instead of fetching the book's page first.
     #[serde(deserialize_with = "deserialize_home_books")]
     pub books: Vec<SearchResult>,
+    /// Browse filters that list this section in full; the app then offers
+    /// "See more". Only used when the source supports browsing.
+    #[serde(default)]
+    pub browse: Option<FilterValues>,
 }
 
 fn deserialize_home_books<'de, D>(deserializer: D) -> Result<Vec<SearchResult>, D::Error>
@@ -320,6 +335,11 @@ pub struct SearchResult {
     /// e.g. "Ongoing" or "Completed", when the listing shows it.
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Short facts for the result card (rank, views...); the first few are shown.
+    #[serde(default)]
+    pub extra: Vec<InfoField>,
     /// Filled by the Rust API after parsing; sources usually omit this.
     #[serde(default)]
     pub source_id: String,
@@ -403,6 +423,8 @@ pub struct ParsedBookDetails {
     pub chapters_count: i32,
     pub genres: Vec<String>,
     pub summary: String,
+    #[serde(default)]
+    pub extra: Vec<InfoField>,
     pub format_hint: Option<BookFormat>,
     #[serde(default)]
     pub download_url: Option<String>,

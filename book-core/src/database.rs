@@ -175,6 +175,11 @@ impl Database {
                 .execute_batch("ALTER TABLE novels ADD COLUMN download_url TEXT;")
                 .await?;
         }
+        if !self.column_exists("books", "extra").await? {
+            self.conn
+                .execute_batch("ALTER TABLE books ADD COLUMN extra TEXT;")
+                .await?;
+        }
         if !self.column_exists("webnovels", "is_series").await? {
             self.conn
                 .execute_batch(
@@ -432,6 +437,11 @@ impl Database {
             rating: row.get::<Option<f64>>(6)?.unwrap_or(0.0) as f32,
             status: row.get::<Option<String>>(7)?.unwrap_or_default(),
             genres: Vec::new(), // Populated out-of-band by query wrappers
+            // JSON list of InfoField; unreadable or missing data just means no extras.
+            extra: row
+                .get::<Option<String>>(23)?
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
             summary: row.get::<Option<String>>(9)?.unwrap_or_default(),
             last_synced: row.get::<Option<i64>>(10)?,
             last_read_timestamp: row.get::<Option<i64>>(11)?.unwrap_or(0),
@@ -537,7 +547,8 @@ impl Database {
                     w.chapters_path, n.format, n.file_path, COALESCE(n.progress, 0.0) AS progress,
                     v.series_id, v.title AS volume_title, v.number AS volume_number,
                     v.id AS volume_id, s.title AS series_title,
-                    n.download_url, COALESCE(w.is_series, 0) AS is_series
+                    n.download_url, COALESCE(w.is_series, 0) AS is_series,
+                    b.extra
              FROM books b
              LEFT JOIN novels n ON n.source_id = b.source_id AND n.book_id = b.id
              LEFT JOIN webnovels w ON w.source_id = b.source_id AND w.book_id = b.id
@@ -568,14 +579,15 @@ impl Database {
             // 1. Core Book Upsert
             self.conn.execute(
                 "INSERT INTO books (id, source_id, in_library, title, author,
-                    cover_url, rating, status, summary, last_synced, last_read_timestamp)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    cover_url, rating, status, summary, last_synced, last_read_timestamp, extra)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(source_id, id) DO UPDATE SET
                    in_library = excluded.in_library, title = excluded.title,
                    author = excluded.author, cover_url = excluded.cover_url,
                    rating = excluded.rating, status = excluded.status,
                    summary = excluded.summary, last_synced = excluded.last_synced,
-                   last_read_timestamp = excluded.last_read_timestamp",
+                   last_read_timestamp = excluded.last_read_timestamp,
+                   extra = excluded.extra",
                 params![
                     base.id.clone(),
                     base.source_id.clone(),
@@ -587,7 +599,8 @@ impl Database {
                     base.status.clone(),
                     base.summary.clone(),
                     last_synced,
-                    base.last_read_timestamp
+                    base.last_read_timestamp,
+                    serde_json::to_string(&base.extra).unwrap_or_else(|_| "[]".to_string())
                 ],
             ).await?;
 
@@ -1654,6 +1667,39 @@ mod tests {
             }
             _ => panic!("local book changed variant"),
         }
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn test_book_extra_info_round_trips() {
+        let path = "extra-info-test.db";
+        let _ = std::fs::remove_file(path);
+        let database = Database::new(DatabaseMode::Local {
+            path: path.to_string(),
+        })
+        .await
+        .unwrap();
+
+        let extra = vec![
+            crate::models::InfoField { label: "Views".into(), value: "75.7M".into() },
+            crate::models::InfoField { label: "Rank".into(), value: "#1".into() },
+        ];
+        let book = Book::Novel(Novel {
+            base: BaseBook {
+                id: "book".to_string(),
+                source_id: "local".to_string(),
+                title: "Book".to_string(),
+                extra: extra.clone(),
+                ..BaseBook::default()
+            },
+            format: BookFormat::Epub,
+            ..Novel::default()
+        });
+        database.save_book(&book).await.unwrap();
+        let loaded = database.get_book("book", "local").await.unwrap().unwrap();
+        assert_eq!(loaded.base().extra, extra);
 
         drop(database);
         let _ = std::fs::remove_file(path);

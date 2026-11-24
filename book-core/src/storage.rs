@@ -282,6 +282,7 @@ pub async fn import_local_file(db: &Database, source_path: &Path) -> Result<Book
         summary: String::new(),
         rating: 0.0,
         genres: Vec::new(),
+        extra: Vec::new(),
         last_read_timestamp: 0,
         in_library: true,
         last_synced: None,

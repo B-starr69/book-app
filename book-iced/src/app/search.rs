@@ -349,14 +349,34 @@ impl MyApp {
             if let Some(status) = result.status.as_deref().filter(|s| !s.is_empty()) {
                 meta_items.push(text(status).size(11).color(theme::TEXT_SLATE_400).into());
             }
+            for field in result.extra.iter().take(2) {
+                meta_items.push(
+                    text(format!("{} {}", field.label, field.value))
+                        .size(11)
+                        .color(theme::TEXT_SLATE_400)
+                        .into(),
+                );
+            }
 
+            let author = result
+                .author
+                .as_deref()
+                .filter(|a| !a.is_empty())
+                .map(|a| text(a).size(12).color(theme::TEXT_SLATE_300));
             let book_info = column![
                 bold_text(title)
                     .size(if is_mobile { 14 } else { 16 })
                     .color(theme::TEXT_SLATE_50),
-                space_y(4.0),
-                row(meta_items).spacing(8).align_y(Alignment::Center),
             ]
+            .push(author)
+            .push(space_y(4.0))
+            .push(
+                row(meta_items)
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .wrap()
+                    .vertical_spacing(4),
+            )
             .spacing(2)
             .width(Length::Fill);
 
