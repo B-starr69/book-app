@@ -42,6 +42,8 @@ pub(super) fn tts_block_text(block: &crate::html_parser::ReaderBlock) -> String 
 pub(super) const SETTING_TTS_PROVIDER: &str = "tts_provider";
 pub(super) const SETTING_TTS_VOICE: &str = "tts_voice";
 pub(super) const SETTING_TTS_SPEED: &str = "tts_speed";
+/// JSON map of language code → offline voice id.
+pub(super) const SETTING_TTS_VOICES_BY_LANGUAGE: &str = "tts_voices_by_language";
 
 fn provider_setting(provider: crate::tts_manager::TtsProvider) -> &'static str {
     match provider {
@@ -50,166 +52,174 @@ fn provider_setting(provider: crate::tts_manager::TtsProvider) -> &'static str {
     }
 }
 
+/// Enough of a chapter to tell its language.
+fn sample_text(blocks: &[crate::html_parser::ReaderBlock]) -> String {
+    let mut sample = String::new();
+    for block in blocks {
+        sample.push_str(&tts_block_text(block));
+        sample.push(' ');
+        if sample.len() > 2000 {
+            break;
+        }
+    }
+    sample
+}
+
 impl MyApp {
-    /// Switches provider and voice list, selecting that provider's first voice.
-    pub(super) fn apply_tts_provider(&mut self, provider: crate::tts_manager::TtsProvider) {
-        self.tts_provider = provider;
-        if let Some(manager) = &self.tts_manager {
-            self.tts_voices = manager.voices_for_provider(provider);
-            if let Some(v) = self.tts_voices.first() {
-                self.selected_tts_voice = v.clone();
-            }
-        } else {
-            self.tts_voices = match provider {
-                crate::tts_manager::TtsProvider::Cloud => crate::tts_manager::cloud_voice_options(),
-                crate::tts_manager::TtsProvider::OnDevice => vec![
-                    crate::tts_manager::TtsVoiceOption {
-                        id: "af_heart".to_string(),
-                        name: "❤️ Heart (US Female - Best)".to_string(),
-                    },
-                    crate::tts_manager::TtsVoiceOption {
-                        id: "am_michael".to_string(),
-                        name: "⭐ Michael (US Male - Best)".to_string(),
-                    },
-                ],
-            };
-            if let Some(v) = self.tts_voices.first() {
-                self.selected_tts_voice = v.clone();
-            }
+    /// The audio player, started on first use.
+    pub(super) fn tts(&mut self) -> crate::tts_manager::TtsManager {
+        self.tts_manager
+            .get_or_insert_with(crate::tts_manager::TtsManager::new)
+            .clone()
+    }
+
+    /// Re-reads the voice list (after installing or removing a pack) and keeps
+    /// the current voice if it's still there.
+    pub(super) fn refresh_tts_voices(&mut self) {
+        self.tts_voices = crate::tts_manager::voices_for_provider(self.tts_provider);
+        let current = self.selected_tts_voice.id.clone();
+        self.select_voice_by_id(&current);
+    }
+
+    /// Selects `id` if offered, otherwise falls back to the first voice.
+    fn select_voice_by_id(&mut self, id: &str) {
+        if let Some(v) = self
+            .tts_voices
+            .iter()
+            .find(|v| v.id == id)
+            .or_else(|| self.tts_voices.first())
+        {
+            self.selected_tts_voice = v.clone();
         }
     }
 
-    /// Restores saved voice settings; the engine itself still loads on first use.
+    /// Switches provider and voice list.
+    pub(super) fn apply_tts_provider(&mut self, provider: crate::tts_manager::TtsProvider) {
+        self.tts_provider = provider;
+        self.refresh_tts_voices();
+    }
+
+    /// Restores saved voice settings.
     pub(super) fn apply_saved_tts(
         &mut self,
         provider: Option<&str>,
         voice: Option<String>,
         speed: Option<f32>,
+        voices_by_language: Option<String>,
     ) {
-        use crate::tts_manager::{TtsProvider, TtsVoiceOption};
+        use crate::tts_manager::TtsProvider;
+        if let Some(map) = voices_by_language.and_then(|json| serde_json::from_str(&json).ok()) {
+            self.tts_voices_by_language = map;
+        }
         match provider {
             Some("cloud") => self.apply_tts_provider(TtsProvider::Cloud),
             Some("on_device") => self.apply_tts_provider(TtsProvider::OnDevice),
             _ => {}
         }
         if let Some(id) = voice {
-            self.selected_tts_voice = self
-                .tts_voices
-                .iter()
-                .find(|v| v.id == id)
-                .cloned()
-                // Named properly once the engine has loaded its full voice list.
-                .unwrap_or(TtsVoiceOption {
-                    name: id.clone(),
-                    id,
-                });
+            self.select_voice_by_id(&id);
         }
         if let Some(speed) = speed.filter(|s| (0.25..=4.0).contains(s)) {
             self.selected_tts_speed = speed;
         }
     }
 
+    /// Picks the voice for the open chapter's language: the one last chosen for
+    /// that language, else any installed voice speaking it.
+    fn match_voice_to_chapter(&mut self) {
+        let Some((_, blocks)) = &self.active_chapter else {
+            return;
+        };
+        let language = book_core::tts::detect_language(&sample_text(blocks)).map(str::to_string);
+        self.tts_chapter_language = language.clone();
+        if self.tts_provider != crate::tts_manager::TtsProvider::OnDevice {
+            return;
+        }
+        let Some(language) = language else {
+            return;
+        };
+        if self.selected_tts_voice.language.as_deref() == Some(language.as_str()) {
+            return;
+        }
+        let remembered = self.tts_voices_by_language.get(&language);
+        if let Some(voice) = self
+            .tts_voices
+            .iter()
+            .find(|v| Some(&v.id) == remembered)
+            .or_else(|| {
+                self.tts_voices
+                    .iter()
+                    .find(|v| v.language.as_deref() == Some(language.as_str()))
+            })
+        {
+            self.selected_tts_voice = voice.clone();
+        }
+    }
+
+    fn save_voice_choice(&mut self) -> Task<Message> {
+        let voice = &self.selected_tts_voice;
+        let mut tasks = vec![self.save_setting(SETTING_TTS_VOICE, voice.id.clone())];
+        if let Some(language) = voice.language.clone() {
+            self.tts_voices_by_language
+                .insert(language, voice.id.clone());
+            if let Ok(json) = serde_json::to_string(&self.tts_voices_by_language) {
+                tasks.push(self.save_setting(SETTING_TTS_VOICES_BY_LANGUAGE, json));
+            }
+        }
+        Task::batch(tasks)
+    }
+
     pub(super) fn update_tts(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::InitTts => {
-                if self.tts_manager.is_some() {
-                    return Task::none();
-                }
-                self.is_tts_loading = true;
-                let provider = self.tts_provider;
-                Task::perform(
-                    async move {
-                        match crate::tts_manager::TtsManager::new().await {
-                            Ok(manager) => {
-                                let voices = manager.voices_for_provider(provider);
-                                Ok((manager, voices))
-                            }
-                            Err(e) => Err(e.to_string()),
-                        }
-                    },
-                    Message::TtsInitialized,
-                )
-            }
-            Message::TtsInitialized(res) => {
-                self.is_tts_loading = false;
-                match res {
-                    Ok((manager, voices)) => {
-                        // The voice chosen earlier, if this engine still offers it.
-                        if let Some(v) = voices
-                            .iter()
-                            .find(|v| v.id == self.selected_tts_voice.id)
-                            .or_else(|| {
-                                voices
-                                    .iter()
-                                    .find(|v| v.id == "af_heart" || v.id == "alloy")
-                            })
-                            .or_else(|| voices.first())
-                        {
-                            self.selected_tts_voice = v.clone();
-                        }
-                        self.tts_voices = voices;
-                        self.tts_manager = Some(manager);
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to init TTS: {}", e);
-                    }
-                }
-                Task::none()
-            }
             Message::SelectTtsProvider(provider) => {
                 self.apply_tts_provider(provider);
                 Task::batch([
                     self.save_setting(SETTING_TTS_PROVIDER, provider_setting(provider).to_string()),
-                    self.save_setting(SETTING_TTS_VOICE, self.selected_tts_voice.id.clone()),
+                    self.save_voice_choice(),
                 ])
             }
             Message::SelectTtsVoice(voice) => {
                 self.selected_tts_voice = voice;
-                self.save_setting(SETTING_TTS_VOICE, self.selected_tts_voice.id.clone())
+                self.save_voice_choice()
             }
             Message::SelectTtsSpeed(speed) => {
                 self.selected_tts_speed = speed;
                 self.save_setting(SETTING_TTS_SPEED, speed.to_string())
             }
             Message::TestTtsVoice => {
-                let test_phrase = "Linley took a deep breath--his journey had just begun. Ah! Tsk, no way was he giving up!";
-                if let Some(manager) = self.tts_manager.clone() {
-                    let voice_id = self.selected_tts_voice.id.clone();
-                    let speed = self.selected_tts_speed;
-                    let provider = self.tts_provider;
-                    let cloud = self.ai.cloud.speech_config();
-
-                    return Task::perform(
-                        async move {
-                            match manager
-                                .synthesize(
-                                    provider,
-                                    test_phrase.to_string(),
-                                    voice_id,
-                                    speed,
-                                    cloud.as_ref(),
-                                )
-                                .await
-                            {
-                                Ok(audio) => {
-                                    // A preview doesn't need to know when playback ends.
-                                    drop(manager.play(audio));
-                                }
-                                Err(e) => eprintln!("TTS preview error: {}", e),
-                            }
-                        },
-                        |_| Message::DatabaseUpdated,
-                    );
-                }
-                Task::none()
+                let test_phrase = crate::tts_manager::sample_sentence(
+                    self.selected_tts_voice.language.as_deref(),
+                );
+                let manager = self.tts();
+                let voice_id = self.selected_tts_voice.id.clone();
+                let speed = self.selected_tts_speed;
+                let provider = self.tts_provider;
+                let cloud = self.ai.cloud.speech_config();
+                Task::perform(
+                    async move {
+                        let audio = manager
+                            .synthesize(
+                                provider,
+                                test_phrase.to_string(),
+                                voice_id,
+                                speed,
+                                cloud.as_ref(),
+                            )
+                            .await
+                            .map_err(|e| format!("Couldn't play the voice: {e:#}"))?;
+                        // A preview doesn't need to know when playback ends.
+                        drop(manager.play(audio));
+                        Ok(())
+                    },
+                    |result| Message::Voices(super::voices::VoiceMessage::Status(result.err())),
+                )
             }
             Message::ToggleTtsPanel => {
                 self.show_tts_panel = !self.show_tts_panel;
                 if self.show_tts_panel {
                     self.ai.show_panel = false;
-                }
-                if self.show_tts_panel && self.tts_manager.is_none() && !self.is_tts_loading {
-                    return Task::done(Message::InitTts);
+                    self.refresh_tts_voices();
+                    self.match_voice_to_chapter();
                 }
                 Task::none()
             }
@@ -218,12 +228,8 @@ impl MyApp {
                 Task::none()
             }
             Message::StartTts => {
-                if self.tts_manager.is_none() {
-                    if !self.is_tts_loading {
-                        return Task::done(Message::InitTts);
-                    }
-                    return Task::none();
-                }
+                self.tts();
+                self.match_voice_to_chapter();
                 let total_blocks = self
                     .active_chapter
                     .as_ref()

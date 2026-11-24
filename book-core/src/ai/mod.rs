@@ -11,7 +11,7 @@ pub mod prompts;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 
 use crate::platform;
 
@@ -99,28 +99,53 @@ pub fn is_model_downloaded(model: &ModelInfo) -> bool {
 pub async fn download_model(
     model: &ModelInfo,
     cancel: &AtomicBool,
-    mut on_progress: impl FnMut(u64, u64),
+    on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf> {
-    use tokio::io::AsyncWriteExt;
-
     let final_path = model_path(model);
     if is_model_downloaded(model) {
         return Ok(final_path);
     }
-    tokio::fs::create_dir_all(models_dir()).await?;
-    let part_path = final_path.with_extension("gguf.part");
+    download_file(
+        model.url,
+        model.size_bytes,
+        &final_path,
+        cancel,
+        on_progress,
+    )
+    .await
+    // Callers recognise a cancel by its message, so leave it unwrapped.
+    .map_err(|e| match is_cancelled(&e) {
+        true => e,
+        false => e.context(format!("Failed to download {}", model.name)),
+    })?;
+    Ok(final_path)
+}
+
+/// Downloads `url` to `dest` through a `.part` file, resuming one left by an
+/// earlier attempt. The file only appears at `dest` once all `size` bytes arrived.
+pub async fn download_file(
+    url: &str,
+    size: u64,
+    dest: &std::path::Path,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    if let Some(dir) = dest.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+    }
+    let mut part_name = dest.as_os_str().to_owned();
+    part_name.push(".part");
+    let part_path = PathBuf::from(part_name);
     let mut downloaded = tokio::fs::metadata(&part_path).await.map_or(0, |m| m.len());
 
     let client = reqwest::Client::new();
-    let mut request = client.get(model.url);
+    let mut request = client.get(url);
     if downloaded > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={downloaded}-"));
     }
-    let mut response = request
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .with_context(|| format!("Failed to download {}", model.name))?;
+    let mut response = request.send().await?.error_for_status()?;
 
     let resumed = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
     if !resumed {
@@ -134,7 +159,7 @@ pub async fn download_model(
         .open(&part_path)
         .await?;
 
-    on_progress(downloaded, model.size_bytes);
+    on_progress(downloaded, size);
     while let Some(chunk) = response.chunk().await? {
         if cancel.load(Ordering::Relaxed) {
             file.flush().await?;
@@ -142,17 +167,14 @@ pub async fn download_model(
         }
         file.write_all(&chunk).await?;
         downloaded += chunk.len() as u64;
-        on_progress(downloaded, model.size_bytes);
+        on_progress(downloaded, size);
     }
     file.flush().await?;
     drop(file);
 
-    if downloaded != model.size_bytes {
-        bail!(
-            "Download incomplete: got {downloaded} of {} bytes",
-            model.size_bytes
-        );
+    if downloaded != size {
+        bail!("Download incomplete: got {downloaded} of {size} bytes");
     }
-    tokio::fs::rename(&part_path, &final_path).await?;
-    Ok(final_path)
+    tokio::fs::rename(&part_path, dest).await?;
+    Ok(())
 }

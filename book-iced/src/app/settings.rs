@@ -1,4 +1,4 @@
-use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
+use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 
 use book_core::importer;
@@ -17,6 +17,7 @@ pub struct SavedPreferences {
     tts_provider: Option<String>,
     tts_voice: Option<String>,
     tts_speed: Option<String>,
+    tts_voices_by_language: Option<String>,
 }
 
 impl MyApp {
@@ -32,6 +33,7 @@ impl MyApp {
                     tts_provider: get(super::tts::SETTING_TTS_PROVIDER).await,
                     tts_voice: get(super::tts::SETTING_TTS_VOICE).await,
                     tts_speed: get(super::tts::SETTING_TTS_SPEED).await,
+                    tts_voices_by_language: get(super::tts::SETTING_TTS_VOICES_BY_LANGUAGE).await,
                 }
             },
             Message::PreferencesLoaded,
@@ -49,6 +51,7 @@ impl MyApp {
             saved.tts_provider.as_deref(),
             saved.tts_voice,
             parse(saved.tts_speed),
+            saved.tts_voices_by_language,
         );
     }
 
@@ -385,219 +388,13 @@ impl MyApp {
             ..Default::default()
         });
 
-        let tts_settings_card = {
-            let tts_content: Element<'a, Message> = if self.is_tts_loading {
-                text("⏳ Loading TTS model and voices...")
-                    .size(14)
-                    .color(theme::TEXT_SLATE_400)
-                    .into()
-            } else if self.tts_manager.is_none() {
-                column![
-                    text("The Kokoro TTS engine provides offline neural speech synthesis with over 50 realistic voices.").size(13).color(theme::TEXT_SLATE_400),
-                    space_y(10.0),
-                    button(bold_text("⚡ Initialize TTS Engine").size(13).color(theme::TEXT_SLATE_50))
-                        .on_press(Message::InitTts)
-                        .padding(iced::Padding { top: 8.0, right: 14.0, bottom: 8.0, left: 14.0 })
-                        .style(|_, status| button::Style {
-                            background: Some(iced::Background::Color(
-                                if status == button::Status::Hovered {
-                                    theme::ACCENT_INDIGO_600
-                                } else {
-                                    theme::ACCENT_INDIGO_500
-                                }
-                            )),
-                            border: iced::Border { radius: 8.0.into(), ..Default::default() },
-                            ..Default::default()
-                        })
-                ].spacing(4).into()
-            } else {
-                let voice_selector = pick_list(
-                    &self.tts_voices[..],
-                    Some(&self.selected_tts_voice),
-                    Message::SelectTtsVoice,
-                )
-                .padding(8);
-
-                let test_btn = button(
-                    bold_text("🔊 Test Voice")
-                        .size(13)
-                        .color(theme::TEXT_SLATE_50),
-                )
-                .on_press(Message::TestTtsVoice)
-                .padding(iced::Padding {
-                    top: 8.0,
-                    right: 14.0,
-                    bottom: 8.0,
-                    left: 14.0,
-                })
-                .style(|_, status| button::Style {
-                    background: Some(iced::Background::Color(
-                        if status == button::Status::Hovered {
-                            theme::ACCENT_INDIGO_600
-                        } else {
-                            theme::ACCENT_INDIGO_500
-                        },
-                    )),
-                    border: iced::Border {
-                        radius: 8.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                });
-
-                let is_on_device = self.tts_provider == crate::tts_manager::TtsProvider::OnDevice;
-                let is_cloud = self.tts_provider == crate::tts_manager::TtsProvider::Cloud;
-
-                let on_device_btn = button(
-                    row![
-                        text("💻").size(13),
-                        bold_text(" On-Device (Kokoro)")
-                            .size(12)
-                            .color(if is_on_device {
-                                theme::TEXT_SLATE_50
-                            } else {
-                                theme::TEXT_SLATE_400
-                            }),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::SelectTtsProvider(
-                    crate::tts_manager::TtsProvider::OnDevice,
-                ))
-                .padding(iced::Padding {
-                    top: 6.0,
-                    right: 12.0,
-                    bottom: 6.0,
-                    left: 12.0,
-                })
-                .style(move |_, status| button::Style {
-                    background: Some(iced::Background::Color(if is_on_device {
-                        theme::ACCENT_INDIGO_600
-                    } else if status == button::Status::Hovered {
-                        theme::BG_SLATE_750
-                    } else {
-                        theme::BG_SLATE_850
-                    })),
-                    border: iced::Border {
-                        color: if is_on_device {
-                            theme::ACCENT_INDIGO_500
-                        } else {
-                            theme::BORDER_SLATE_700
-                        },
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                });
-
-                let cloud_btn = button(
-                    row![
-                        text("☁️").size(13),
-                        bold_text(" Cloud (OpenAI-compatible)")
-                            .size(12)
-                            .color(if is_cloud {
-                                theme::TEXT_SLATE_50
-                            } else {
-                                theme::TEXT_SLATE_400
-                            }),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::SelectTtsProvider(
-                    crate::tts_manager::TtsProvider::Cloud,
-                ))
-                .padding(iced::Padding {
-                    top: 6.0,
-                    right: 12.0,
-                    bottom: 6.0,
-                    left: 12.0,
-                })
-                .style(move |_, status| button::Style {
-                    background: Some(iced::Background::Color(if is_cloud {
-                        theme::ACCENT_INDIGO_600
-                    } else if status == button::Status::Hovered {
-                        theme::BG_SLATE_750
-                    } else {
-                        theme::BG_SLATE_850
-                    })),
-                    border: iced::Border {
-                        color: if is_cloud {
-                            theme::ACCENT_INDIGO_500
-                        } else {
-                            theme::BORDER_SLATE_700
-                        },
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                });
-
-                let provider_row = row![on_device_btn, cloud_btn]
-                    .spacing(8)
-                    .align_y(Alignment::Center);
-
-                let voice_control: Element<'a, Message> = if is_mobile {
-                    column![
-                        voice_selector.width(Length::Fill),
-                        test_btn.width(Length::Fill),
-                    ]
-                    .spacing(8)
-                    .width(Length::Fill)
-                    .into()
-                } else {
-                    row![voice_selector, test_btn,]
-                        .spacing(10)
-                        .align_y(Alignment::Center)
-                        .into()
-                };
-
-                column![
-                    text("Engine Provider:").size(13).color(theme::TEXT_SLATE_400),
-                    space_y(4.0),
-                    provider_row,
-                    space_y(10.0),
-                    text("Narrator Voice:").size(13).color(theme::TEXT_SLATE_400),
-                    space_y(4.0),
-                    voice_control,
-                    space_y(8.0),
-                    text("Tip: Cloud uses the provider and API key from Reading assistant → Cloud (speech API, billed by the provider), while On-Device (Kokoro) runs 100% offline.").size(12).color(theme::TEXT_SLATE_500),
-                ].spacing(4).into()
-            };
-
-            container(
-                column![
-                    bold_text("Audio & Text-to-Speech (TTS)")
-                        .size(17)
-                        .color(theme::TEXT_SLATE_50),
-                    space_y(4.0),
-                    text("Configure speech synthesis for audiobook listening.")
-                        .size(13)
-                        .color(theme::TEXT_SLATE_400),
-                    space_y(12.0),
-                    tts_content,
-                ]
-                .spacing(4),
-            )
-            .padding(if is_mobile { 14 } else { 20 })
-            .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::BG_SLATE_850)),
-                border: iced::Border {
-                    color: theme::BORDER_SLATE_800,
-                    width: 1.0,
-                    radius: 10.0.into(),
-                },
-                ..Default::default()
-            })
-        };
-
         scrollable(
             column![
                 bold_text("Sources & Settings")
                     .size(if is_mobile { 20 } else { 24 })
                     .color(theme::TEXT_SLATE_50),
                 space_y(if is_mobile { 10.0 } else { 16.0 }),
-                tts_settings_card,
+                self.render_voice_settings_card(is_mobile),
                 space_y(if is_mobile { 10.0 } else { 16.0 }),
                 self.render_ai_settings_card(),
                 space_y(if is_mobile { 10.0 } else { 16.0 }),
@@ -629,8 +426,13 @@ mod tests {
             tts_provider: Some("cloud".to_string()),
             tts_voice: Some("nova".to_string()),
             tts_speed: Some("1.5".to_string()),
+            tts_voices_by_language: Some(r#"{"fr":"vits-piper-fr_FR-siwis-medium#0"}"#.to_string()),
         });
         assert_eq!(app.reader_font_size, 20.0);
+        assert_eq!(
+            app.tts_voices_by_language.get("fr").map(String::as_str),
+            Some("vits-piper-fr_FR-siwis-medium#0")
+        );
         assert_eq!(app.tts_provider, TtsProvider::Cloud);
         assert_eq!(app.selected_tts_voice.id, "nova");
         assert_eq!(app.selected_tts_speed, 1.5);

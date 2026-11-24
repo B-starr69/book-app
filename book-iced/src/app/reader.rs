@@ -176,6 +176,29 @@ fn nav_button<'a>(
 }
 
 impl MyApp {
+    /// Which language the open chapter is in, and whether a voice speaks it.
+    fn render_chapter_language_hint(&self) -> Option<Element<'_, Message>> {
+        let language = self.tts_chapter_language.as_deref()?;
+        let name = book_core::tts::language_name(language);
+        let offline = self.tts_provider == crate::tts_manager::TtsProvider::OnDevice;
+        let has_voice = self
+            .tts_voices
+            .iter()
+            .any(|v| v.language.as_deref() == Some(language));
+        let (message, color) = if offline && !has_voice {
+            (
+                format!(
+                    "This chapter looks {name}, and no {name} voice is installed. \
+                     Get one in Settings → Read aloud."
+                ),
+                theme::STAR_AMBER,
+            )
+        } else {
+            (format!("Chapter language: {name}"), theme::TEXT_SLATE_500)
+        };
+        Some(text(message).size(11).color(color).into())
+    }
+
     /// The chapter `offset` places from the one open in the reader.
     fn adjacent_chapter(&self, offset: isize) -> Option<&book_core::models::Chapter> {
         let (open, _) = self.active_chapter.as_ref()?;
@@ -681,25 +704,7 @@ impl MyApp {
 
         // Build TTS Top Bar Button
         let tts_toggle_btn: Element<'a, Message> = {
-            let btn_content: Element<'a, Message> = if self.is_tts_loading {
-                row![
-                    text("⏳").size(13),
-                    bold_text(" Initializing TTS...")
-                        .size(12)
-                        .color(theme::TEXT_SLATE_400),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center)
-                .into()
-            } else if self.tts_manager.is_none() {
-                row![
-                    text("🎧").size(14),
-                    bold_text(" TTS").size(12).color(theme::TEXT_SLATE_50),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .into()
-            } else {
+            let btn_content: Element<'a, Message> = {
                 match &self.tts_state {
                     TtsState::Playing {
                         block_index,
@@ -870,48 +875,28 @@ impl MyApp {
             ]
             .align_y(Alignment::Center);
 
-            let tts_card_body: Element<'a, Message> = if self.is_tts_loading {
+            let no_offline_voice = self.tts_provider == crate::tts_manager::TtsProvider::OnDevice
+                && self.tts_voices.is_empty();
+            let tts_card_body: Element<'a, Message> = if no_offline_voice {
                 column![
-                    text("⏳ Initializing Kokoro TTS neural model...")
+                    text("No offline voice installed yet.")
                         .size(13)
                         .color(theme::TEXT_SLATE_300),
-                    space_y(4.0),
-                    text("Loading neural weights and voice embeddings.")
+                    text("Download one in Settings → Read aloud (Piper voices cover about 40 languages), or switch to a cloud voice.")
                         .size(12)
                         .color(theme::TEXT_SLATE_400),
-                ]
-                .spacing(4)
-                .into()
-            } else if self.tts_manager.is_none() {
-                column![
-                    text(
-                        "Kokoro offline neural TTS reads chapters with high quality natural voices."
-                    )
-                    .size(13)
-                    .color(theme::TEXT_SLATE_300),
-                    space_y(10.0),
-                    button(
-                        bold_text("⚡ Initialize TTS Engine")
-                            .size(13)
-                            .color(theme::TEXT_SLATE_50)
-                    )
-                    .on_press(Message::InitTts)
-                    .width(Length::Fill)
-                    .padding(10)
-                    .style(|_, status| button::Style {
-                        background: Some(iced::Background::Color(
-                            if status == button::Status::Hovered {
-                                theme::ACCENT_INDIGO_600
-                            } else {
-                                theme::ACCENT_INDIGO_500
-                            }
-                        )),
-                        border: iced::Border {
-                            radius: 8.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
+                    space_y(6.0),
+                    row![
+                        super::listing::primary_button(
+                            "Open Settings",
+                            Message::TabSelected(super::Tab::Settings)
+                        ),
+                        super::listing::secondary_button(
+                            "Use cloud",
+                            Message::SelectTtsProvider(crate::tts_manager::TtsProvider::Cloud)
+                        ),
+                    ]
+                    .spacing(8),
                 ]
                 .spacing(4)
                 .into()
@@ -1316,6 +1301,7 @@ impl MyApp {
                             .align_y(Alignment::Center),
                     ]
                     .spacing(2),
+                    self.render_chapter_language_hint(),
                 ]
                 .spacing(2)
                 .into()

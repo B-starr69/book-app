@@ -30,11 +30,23 @@ llama-cpp-2 = { version = "0.1.160", optional = true }
 # OS credential store for cloud AI API keys.
 keyring = "4.2"
 scraper = "0.29.0"
+# On-device speech (Piper and Kokoro voices). The build downloads sherpa-onnx's
+# prebuilt libraries; both crates are pinned to the same release. Shared, not
+# static: its prebuilt C++ (older libstdc++) clashes with llama.cpp's when both
+# are linked into one binary. The .so files are copied next to the executable.
+sherpa-onnx = { version = "=1.13.8", optional = true, default-features = false, features = ["shared"] }
+sherpa-onnx-sys = { version = "=1.13.8", optional = true, default-features = false, features = ["shared"] }
+# Voice packs ship as .tar.bz2 archives.
+tar = "0.4"
+bzip2 = "0.5"
+# Picks the voice language for a chapter.
+whatlang = "0.16"
 ego-tree = "0.11"
 
 [features]
-default = ["vulkan"]
+default = ["vulkan", "local-tts"]
 local-ai = ["dep:llama-cpp-2"]
+local-tts = ["dep:sherpa-onnx", "dep:sherpa-onnx-sys"]
 # GPU offload through Vulkan (needs vulkan-loader-devel, vulkan-headers and glslc to build).
 vulkan = ["local-ai", "llama-cpp-2/vulkan"]
 

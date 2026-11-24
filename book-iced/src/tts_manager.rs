@@ -1,9 +1,8 @@
 use anyhow::Result;
 use book_core::ai::cloud::CloudConfig;
-use kokoro_tiny::TtsEngine as KokoroEngine;
 use rodio::{OutputStream, Sink, Source, buffer::SamplesBuffer};
+use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -17,7 +16,7 @@ pub enum TtsProvider {
 impl std::fmt::Display for TtsProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TtsProvider::OnDevice => write!(f, "💻 On-Device (Kokoro)"),
+            TtsProvider::OnDevice => write!(f, "💻 Offline voices"),
             TtsProvider::Cloud => write!(f, "☁️ Cloud (OpenAI-compatible)"),
         }
     }
@@ -161,6 +160,8 @@ impl AudioPlayer {
 pub struct TtsVoiceOption {
     pub id: String,
     pub name: String,
+    /// ISO 639-1 language of an offline voice; cloud voices speak anything.
+    pub language: Option<String>,
 }
 
 impl std::fmt::Display for TtsVoiceOption {
@@ -186,194 +187,92 @@ pub fn cloud_voice_options() -> Vec<TtsVoiceOption> {
     .map(|(id, name)| TtsVoiceOption {
         id: id.to_string(),
         name: name.to_string(),
+        language: None,
     })
     .collect()
 }
 
-pub fn format_voice_display(id: &str) -> String {
-    match id {
-        "af_heart" => "❤️ Heart (US Female - Best)".to_string(),
-        "af_bella" => "Bella (US Female)".to_string(),
-        "af_sarah" => "Sarah (US Female)".to_string(),
-        "af_nova" => "Nova (US Female)".to_string(),
-        "af_sky" => "Sky (US Female)".to_string(),
-        "af_nicole" => "Nicole (US Female)".to_string(),
-        "af_alloy" => "Alloy (US Female)".to_string(),
-        "af_jessica" => "Jessica (US Female)".to_string(),
-        "af_kore" => "Kore (US Female)".to_string(),
-        "af_river" => "River (US Female)".to_string(),
-        "af_aoede" => "Aoede (US Female)".to_string(),
-        "am_michael" => "⭐ Michael (US Male - Best)".to_string(),
-        "am_adam" => "Adam (US Male)".to_string(),
-        "am_eric" => "Eric (US Male)".to_string(),
-        "am_fenrir" => "Fenrir (US Male)".to_string(),
-        "am_liam" => "Liam (US Male)".to_string(),
-        "am_onyx" => "Onyx (US Male)".to_string(),
-        "am_puck" => "Puck (US Male)".to_string(),
-        "am_echo" => "Echo (US Male)".to_string(),
-        "am_santa" => "Santa (US Male)".to_string(),
-        "bf_emma" => "Emma (UK Female)".to_string(),
-        "bf_isabella" => "Isabella (UK Female)".to_string(),
-        "bf_alice" => "Alice (UK Female)".to_string(),
-        "bf_lily" => "Lily (UK Female)".to_string(),
-        "bm_george" => "George (UK Male)".to_string(),
-        "bm_daniel" => "Daniel (UK Male)".to_string(),
-        "bm_fable" => "Fable (UK Male)".to_string(),
-        "bm_lewis" => "Lewis (UK Male)".to_string(),
-        "jf_gongitsune" => "Gongitsune (JP Female)".to_string(),
-        "jf_alpha" => "Alpha (JP Female)".to_string(),
-        "jf_nezumi" => "Nezumi (JP Female)".to_string(),
-        "jf_tebukuro" => "Tebukuro (JP Female)".to_string(),
-        "jm_kumo" => "Kumo (JP Male)".to_string(),
-        "zf_xiaoxiao" => "Xiaoxiao (CN Female)".to_string(),
-        "zf_xiaoni" => "Xiaoni (CN Female)".to_string(),
-        "zf_xiaobei" => "Xiaobei (CN Female)".to_string(),
-        "zf_xiaoyi" => "Xiaoyi (CN Female)".to_string(),
-        "zm_yunyang" => "Yunyang (CN Male)".to_string(),
-        "zm_yunxia" => "Yunxia (CN Male)".to_string(),
-        "zm_yunxi" => "Yunxi (CN Male)".to_string(),
-        "zm_yunjian" => "Yunjian (CN Male)".to_string(),
-        _ => {
-            let parts: Vec<&str> = id.split('_').collect();
-            if parts.len() == 2 {
-                let prefix = match parts[0] {
-                    "af" => "US Female",
-                    "am" => "US Male",
-                    "bf" => "UK Female",
-                    "bm" => "UK Male",
-                    "ef" => "ES Female",
-                    "em" => "ES Male",
-                    "ff" => "FR Female",
-                    "hf" => "HI Female",
-                    "hm" => "HI Male",
-                    "if" => "IT Female",
-                    "im" => "IT Male",
-                    "jf" => "JP Female",
-                    "jm" => "JP Male",
-                    "pf" => "PT Female",
-                    "pm" => "PT Male",
-                    "zf" => "CN Female",
-                    "zm" => "CN Male",
-                    _ => parts[0],
-                };
-                let mut name = parts[1].to_string();
-                if let Some(first) = name.get_mut(0..1) {
-                    first.make_ascii_uppercase();
-                }
-                format!("{} ({})", name, prefix)
-            } else {
-                id.to_string()
-            }
-        }
+/// Installed offline voices, sorted by language.
+pub fn offline_voice_options() -> Vec<TtsVoiceOption> {
+    book_core::tts::installed_voices()
+        .into_iter()
+        .map(|v| TtsVoiceOption {
+            name: v.label(),
+            id: v.id,
+            language: Some(v.language),
+        })
+        .collect()
+}
+
+pub fn voices_for_provider(provider: TtsProvider) -> Vec<TtsVoiceOption> {
+    match provider {
+        TtsProvider::OnDevice => offline_voice_options(),
+        TtsProvider::Cloud => cloud_voice_options(),
     }
 }
 
-/// Owns the on-device engine and the audio player. Cloning is cheap; only
-/// on-device synthesis takes the engine lock, so playback controls never block.
+/// A short line to try a voice with, in its own language.
+pub fn sample_sentence(language: Option<&str>) -> &'static str {
+    match language {
+        Some("fr") => "Il prit une profonde inspiration : son voyage ne faisait que commencer.",
+        Some("es") => "Respiró hondo: su viaje apenas comenzaba.",
+        Some("de") => "Er holte tief Luft – seine Reise hatte gerade erst begonnen.",
+        Some("it") => "Fece un respiro profondo: il suo viaggio era appena cominciato.",
+        Some("pt") => "Ele respirou fundo: sua jornada estava apenas começando.",
+        Some("nl") => "Hij haalde diep adem: zijn reis was nog maar net begonnen.",
+        Some("ru") => "Он глубоко вздохнул: его путешествие только начиналось.",
+        Some("uk") => "Він глибоко вдихнув: його подорож тільки починалася.",
+        Some("pl") => "Wziął głęboki oddech: jego podróż dopiero się zaczynała.",
+        Some("tr") => "Derin bir nefes aldı: yolculuğu daha yeni başlıyordu.",
+        Some("ar") => "أخذ نفسًا عميقًا، فرحلته بدأت للتو.",
+        Some("zh") => "他深吸了一口气，他的旅程才刚刚开始。",
+        Some("ja") => "彼は深く息を吸った。旅はまだ始まったばかりだった。",
+        Some("hi") => "उसने गहरी साँस ली, उसकी यात्रा अभी शुरू ही हुई थी।",
+        Some("vi") => "Anh hít một hơi thật sâu: cuộc hành trình của anh chỉ vừa mới bắt đầu.",
+        _ => "Linley took a deep breath. His journey had just begun, and no way was he giving up!",
+    }
+}
+
+/// Owns the offline engine and the audio player. Cloning is cheap; only
+/// offline synthesis takes the engine lock, so playback controls never block.
 #[derive(Clone)]
 pub struct TtsManager {
-    engine: Arc<Mutex<KokoroEngine>>,
+    #[cfg(feature = "local-tts")]
+    engine: Arc<book_core::tts::LocalEngine>,
     player: AudioPlayer,
 }
 
-impl TtsManager {
-    pub async fn new() -> Result<Self> {
-        let engine = KokoroEngine::new().await.map_err(anyhow::Error::msg)?;
-        let player = AudioPlayer::new();
+impl Default for TtsManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-        Ok(Self {
-            engine: Arc::new(Mutex::new(engine)),
-            player,
+impl TtsManager {
+    /// Models load on first use, so this is instant.
+    pub fn new() -> Self {
+        Self {
+            #[cfg(feature = "local-tts")]
+            engine: Arc::new(book_core::tts::LocalEngine::new()),
+            player: AudioPlayer::new(),
+        }
+    }
+
+    /// Synthesizes with an installed voice pack. Blocking: run it on a blocking thread.
+    #[cfg(feature = "local-tts")]
+    fn synthesize_offline(&self, text: &str, voice: &str, speed: f32) -> Result<TtsAudio> {
+        let cleaned = crate::novel_preprocessor::preprocess_novel_text(text);
+        let (samples, sample_rate) = self.engine.synthesize(voice, &cleaned, speed)?;
+        Ok(TtsAudio {
+            samples: crate::novel_preprocessor::add_acoustic_boundary_padding(samples, sample_rate),
+            sample_rate,
+            playback_speed: 1.0,
         })
     }
 
-    pub fn voices_for_provider(&self, provider: TtsProvider) -> Vec<TtsVoiceOption> {
-        match provider {
-            TtsProvider::OnDevice => self.on_device_voice_options(),
-            TtsProvider::Cloud => cloud_voice_options(),
-        }
-    }
-
-    pub fn on_device_voice_options(&self) -> Vec<TtsVoiceOption> {
-        let mut raw_voices = match self.engine.lock() {
-            Ok(engine) => engine.voices(),
-            Err(_) => Vec::new(),
-        };
-        raw_voices.sort();
-
-        let top_priority = [
-            "af_heart",
-            "am_michael",
-            "af_bella",
-            "af_sarah",
-            "af_nova",
-            "af_sky",
-            "af_nicole",
-            "am_adam",
-            "am_eric",
-            "am_fenrir",
-            "bf_emma",
-            "bf_isabella",
-            "bm_george",
-            "bm_daniel",
-        ];
-
-        let mut result = Vec::new();
-
-        for id in top_priority {
-            if raw_voices.iter().any(|v| v == id) {
-                result.push(TtsVoiceOption {
-                    id: id.to_string(),
-                    name: format_voice_display(id),
-                });
-            }
-        }
-
-        for id in &raw_voices {
-            if !top_priority.contains(&id.as_str()) {
-                result.push(TtsVoiceOption {
-                    id: id.clone(),
-                    name: format_voice_display(id),
-                });
-            }
-        }
-
-        result
-    }
-
-    /// Synthesizes using local Kokoro neural model with novel text preprocessing,
-    /// sentence chunking, inter-sentence breath pauses, and acoustic boundary padding.
-    /// Blocking: run it on a blocking thread.
-    pub fn synthesize_on_device(&self, text: &str, voice: Option<&str>) -> Result<Vec<f32>> {
-        let mut engine = self
-            .engine
-            .lock()
-            .map_err(|_| anyhow::anyhow!("TTS engine lock poisoned"))?;
-        let cleaned = crate::novel_preprocessor::preprocess_novel_text(text);
-        let sentences = crate::novel_preprocessor::split_into_sentences(&cleaned);
-
-        let mut all_samples = Vec::new();
-        for (i, sentence) in sentences.iter().enumerate() {
-            let s = sentence.trim();
-            if s.is_empty() {
-                continue;
-            }
-            let samples = engine.synthesize(s, voice).map_err(anyhow::Error::msg)?;
-            all_samples.extend(samples);
-
-            if i + 1 < sentences.len() {
-                all_samples.extend(crate::novel_preprocessor::inter_sentence_silence(
-                    24000, 0.120,
-                ));
-            }
-        }
-
-        if all_samples.is_empty() {
-            all_samples = vec![0.0; 2400];
-        }
-
-        let padded = crate::novel_preprocessor::add_acoustic_boundary_padding(all_samples, 24000);
-        Ok(padded)
+    #[cfg(not(feature = "local-tts"))]
+    fn synthesize_offline(&self, _text: &str, _voice: &str, _speed: f32) -> Result<TtsAudio> {
+        anyhow::bail!("This build has no offline voices; use a cloud voice")
     }
 
     /// Synthesizes with an OpenAI-compatible `/audio/speech` endpoint, decoding the MP3
@@ -433,15 +332,10 @@ impl TtsManager {
             }
             TtsProvider::OnDevice => {
                 let manager = self.clone();
-                let samples = tokio::task::spawn_blocking(move || {
-                    manager.synthesize_on_device(&text, Some(&voice))
+                tokio::task::spawn_blocking(move || {
+                    manager.synthesize_offline(&text, &voice, speed)
                 })
-                .await??;
-                Ok(TtsAudio {
-                    samples,
-                    sample_rate: 24000,
-                    playback_speed: speed,
-                })
+                .await?
             }
         }
     }

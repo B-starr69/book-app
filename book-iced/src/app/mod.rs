@@ -19,6 +19,7 @@ mod reader;
 mod search;
 mod settings;
 mod tts;
+mod voices;
 
 pub use reader::ReaderShortcut;
 pub use settings::SavedPreferences;
@@ -128,16 +129,6 @@ pub enum Message {
     ToggleBookMenu,
     ReaderScrolled(iced::widget::scrollable::Viewport),
     ImageDownloaded(Result<std::path::PathBuf, String>),
-    InitTts,
-    TtsInitialized(
-        Result<
-            (
-                crate::tts_manager::TtsManager,
-                Vec<crate::tts_manager::TtsVoiceOption>,
-            ),
-            String,
-        >,
-    ),
     SelectTtsProvider(crate::tts_manager::TtsProvider),
     SelectTtsVoice(crate::tts_manager::TtsVoiceOption),
     SelectTtsSpeed(f32),
@@ -152,6 +143,7 @@ pub enum Message {
     CloseTtsPanel,
     SpeakNextBlock(usize, usize),
     Ai(ai::AiMessage),
+    Voices(voices::VoiceMessage),
     TtsBlockFinished {
         generation: usize,
         block: usize,
@@ -223,7 +215,11 @@ pub struct MyApp {
     pub tts_voices: Vec<crate::tts_manager::TtsVoiceOption>,
     pub selected_tts_voice: crate::tts_manager::TtsVoiceOption,
     pub selected_tts_speed: f32,
-    pub is_tts_loading: bool,
+    /// Offline voice last chosen for each language (ISO 639-1 → voice id).
+    pub tts_voices_by_language: std::collections::BTreeMap<String, String>,
+    /// Language detected for the open chapter when read-aloud last started.
+    pub tts_chapter_language: Option<String>,
+    pub voice_library: voices::VoiceLibrary,
     pub tts_state: TtsState,
     pub active_tts_block: Option<usize>,
     pub show_tts_panel: bool,
@@ -308,11 +304,14 @@ impl MyApp {
             tts_prefetch: None,
             tts_voices: Vec::new(),
             selected_tts_voice: crate::tts_manager::TtsVoiceOption {
-                id: "af_heart".to_string(),
-                name: "❤️ Heart (US Female - Best)".to_string(),
+                id: String::new(),
+                name: "No voice installed".to_string(),
+                language: None,
             },
             selected_tts_speed: 1.0,
-            is_tts_loading: false,
+            tts_voices_by_language: Default::default(),
+            tts_chapter_language: None,
+            voice_library: Default::default(),
             tts_state: TtsState::Stopped,
             active_tts_block: None,
             show_tts_panel: false,
@@ -359,10 +358,12 @@ impl MyApp {
                     Tab::Discover if self.discover_sections.is_empty() => {
                         Task::done(Message::LoadDiscoverData)
                     }
+                    Tab::Settings => self.open_voice_library(),
                     _ => Task::none(),
                 }
             }
             Message::Ai(message) => self.update_ai(message),
+            Message::Voices(message) => self.update_voices(message),
             Message::WindowCloseRequested(id) => {
                 if let Some(manager) = &self.tts_manager {
                     manager.stop();
@@ -428,9 +429,7 @@ impl MyApp {
             | Message::ReaderShortcut(..)
             | Message::SetReaderFontSize(..)
             | Message::ImageDownloaded(..)) => self.update_reader(m),
-            m @ (Message::InitTts
-            | Message::TtsInitialized(..)
-            | Message::SelectTtsProvider(..)
+            m @ (Message::SelectTtsProvider(..)
             | Message::SelectTtsVoice(..)
             | Message::SelectTtsSpeed(..)
             | Message::TestTtsVoice
