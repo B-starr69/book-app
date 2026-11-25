@@ -42,11 +42,14 @@ bzip2 = "0.5"
 # Picks the voice language for a chapter.
 whatlang = "0.16"
 ego-tree = "0.11"
+# Offline translation (NLLB) through CTranslate2, built from source with cmake.
+ct2rs = { version = "0.11.3", optional = true, default-features = false, features = ["ruy", "sentencepiece"] }
 
 [features]
-default = ["vulkan", "local-tts"]
+default = ["vulkan", "local-tts", "local-mt"]
 local-ai = ["dep:llama-cpp-2"]
 local-tts = ["dep:sherpa-onnx", "dep:sherpa-onnx-sys"]
+local-mt = ["dep:ct2rs"]
 # GPU offload through Vulkan (needs vulkan-loader-devel, vulkan-headers and glslc to build).
 vulkan = ["local-ai", "llama-cpp-2/vulkan"]
 

@@ -9,6 +9,7 @@ pub mod fetcher;
 pub mod importer;
 mod js_html;
 pub mod models;
+pub mod nllb;
 pub mod platform;
 pub mod rate_limit;
 pub mod secrets;

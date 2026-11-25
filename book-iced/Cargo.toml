@@ -20,8 +20,10 @@ regex = "1.10"
 rfd = "0.15"
 
 [features]
-default = ["vulkan", "local-tts"]
+default = ["vulkan", "local-tts", "local-mt"]
 # Offline voices (Piper, Kokoro) through sherpa-onnx.
 local-tts = ["book-core/local-tts"]
+# Offline translation (NLLB) through CTranslate2.
+local-mt = ["book-core/local-mt"]
 # GPU offload for the reading assistant (needs vulkan-loader-devel, vulkan-headers, glslc).
 vulkan = ["book-core/vulkan"]
