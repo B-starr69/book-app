@@ -333,6 +333,13 @@ mod engine {
             Self::default()
         }
 
+        /// Frees the loaded model, unless a translation is using it right now.
+        pub fn unload(&self) {
+            if let Ok(mut loaded) = self.loaded.try_lock() {
+                *loaded = None;
+            }
+        }
+
         /// Translates whole paragraphs, splitting long ones into sentences.
         /// Blocking: run it off the async runtime.
         pub fn translate(

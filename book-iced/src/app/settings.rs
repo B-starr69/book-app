@@ -398,6 +398,8 @@ impl MyApp {
                 space_y(if is_mobile { 10.0 } else { 16.0 }),
                 self.render_ai_settings_card(),
                 space_y(if is_mobile { 10.0 } else { 16.0 }),
+                self.render_storage_card(),
+                space_y(if is_mobile { 10.0 } else { 16.0 }),
                 epub_import_card,
                 space_y(if is_mobile { 10.0 } else { 16.0 }),
                 importer_card,

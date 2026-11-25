@@ -186,6 +186,8 @@ pub struct AiState {
     pending: Option<AiMessage>,
     /// `(downloaded, total)` bytes while a model download runs.
     pub download: Option<(u64, u64)>,
+    /// The model being downloaded (not always the selected one).
+    pub downloading: Option<&'static ModelInfo>,
     download_cancel: Arc<AtomicBool>,
     pub show_panel: bool,
     pub view: AiView,
@@ -242,6 +244,7 @@ impl Default for AiState {
             loading_engine: false,
             pending: None,
             download: None,
+            downloading: None,
             download_cancel: Arc::new(AtomicBool::new(false)),
             show_panel: false,
             view: AiView::Chapter,
@@ -315,6 +318,8 @@ pub enum AiMessage {
     SelectModel(ModelInfo),
     SetGpu(bool),
     Download,
+    DownloadModel(&'static ModelInfo),
+    DeleteModel(&'static ModelInfo),
     CancelDownload,
     DownloadProgress(u64, u64),
     DownloadFinished(Result<(), String>),
@@ -592,40 +597,19 @@ impl MyApp {
                 self.ai.engine = None;
                 self.save_setting(SETTING_GPU, use_gpu.to_string())
             }
-            AiMessage::Download => {
-                if self.ai.download.is_some() {
+            AiMessage::Download => self.download_ai_model(self.ai.model()),
+            AiMessage::DownloadModel(model) => self.download_ai_model(model),
+            AiMessage::DeleteModel(model) => {
+                if self.ai.downloading == Some(model) {
                     return Task::none();
                 }
-                let model = self.ai.model();
-                let cancel = Arc::new(AtomicBool::new(false));
-                self.ai.download_cancel = cancel.clone();
-                self.ai.download = Some((0, model.size_bytes));
-                self.ai.error = None;
-                Task::run(
-                    iced::stream::channel(16, async move |mut out| {
-                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                        let work = tokio::spawn(async move {
-                            let mut last_step = u64::MAX;
-                            ai::download_model(model, &cancel, |done, total| {
-                                // Report every 0.5% so the UI isn't flooded with updates.
-                                let step = done * 200 / total.max(1);
-                                if step != last_step {
-                                    last_step = step;
-                                    let _ = tx.send(AiMessage::DownloadProgress(done, total));
-                                }
-                            })
-                            .await
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                        });
-                        while let Some(progress) = rx.recv().await {
-                            let _ = out.send(progress).await;
-                        }
-                        let result = work.await.unwrap_or_else(|e| Err(e.to_string()));
-                        let _ = out.send(AiMessage::DownloadFinished(result)).await;
-                    }),
-                    Message::Ai,
-                )
+                if model.id == self.ai.model_id {
+                    self.ai.engine = None;
+                }
+                if let Err(e) = ai::delete_model(model) {
+                    self.ai.error = Some(format!("{e:#}"));
+                }
+                self.refresh_storage()
             }
             AiMessage::CancelDownload => {
                 self.ai.download_cancel.store(true, Ordering::Relaxed);
@@ -639,13 +623,14 @@ impl MyApp {
             }
             AiMessage::DownloadFinished(result) => {
                 self.ai.download = None;
+                self.ai.downloading = None;
                 // The model loads lazily on first use, so a download alone doesn't take 2 GB of RAM.
                 if let Err(e) = result
                     && e != ai::Cancelled.to_string()
                 {
                     self.ai.error = Some(e);
                 }
-                Task::none()
+                self.refresh_storage()
             }
             AiMessage::EngineLoaded(result) => {
                 self.ai.loading_engine = false;
@@ -654,7 +639,9 @@ impl MyApp {
                         self.ai.engine = Some(engine);
                         let translation = self.resume_translation_after_engine(None);
                         match self.ai.pending.take() {
-                            Some(pending) => Task::batch([Task::done(Message::Ai(pending)), translation]),
+                            Some(pending) => {
+                                Task::batch([Task::done(Message::Ai(pending)), translation])
+                            }
                             None => translation,
                         }
                     }
@@ -1464,7 +1451,11 @@ impl MyApp {
         }
         let model = self.ai.model();
         if let Some((done, total)) = self.ai.download {
-            return Some(download_progress(model, done, total));
+            return Some(download_progress(
+                self.ai.downloading.unwrap_or(model),
+                done,
+                total,
+            ));
         }
         if !ai::is_model_downloaded(model) {
             return Some(
@@ -1862,6 +1853,42 @@ impl MyApp {
         r.into()
     }
 
+    fn download_ai_model(&mut self, model: &'static ModelInfo) -> Task<Message> {
+        if self.ai.download.is_some() || ai::is_model_downloaded(model) {
+            return Task::none();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai.download_cancel = cancel.clone();
+        self.ai.download = Some((0, model.size_bytes));
+        self.ai.downloading = Some(model);
+        self.ai.error = None;
+        Task::run(
+            iced::stream::channel(16, async move |mut out| {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let work = tokio::spawn(async move {
+                    let mut last_step = u64::MAX;
+                    ai::download_model(model, &cancel, |done, total| {
+                        // Report every 0.5% so the UI isn't flooded with updates.
+                        let step = done * 200 / total.max(1);
+                        if step != last_step {
+                            last_step = step;
+                            let _ = tx.send(AiMessage::DownloadProgress(done, total));
+                        }
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                });
+                while let Some(progress) = rx.recv().await {
+                    let _ = out.send(progress).await;
+                }
+                let result = work.await.unwrap_or_else(|e| Err(e.to_string()));
+                let _ = out.send(AiMessage::DownloadFinished(result)).await;
+            }),
+            Message::Ai,
+        )
+    }
+
     pub(super) fn render_ai_settings_card(&self) -> Element<'_, Message> {
         let backend = self.ai.backend;
         let switch = row![
@@ -2072,7 +2099,7 @@ impl MyApp {
         .width(Length::Fill);
 
         let status: Element<'_, Message> = if let Some((done, total)) = self.ai.download {
-            download_progress(model, done, total)
+            download_progress(self.ai.downloading.unwrap_or(model), done, total)
         } else if ai::is_model_downloaded(model) {
             let state = match &self.ai.engine {
                 Some(engine) => format!("Downloaded · running on {}", engine.acceleration()),
@@ -2403,7 +2430,13 @@ pub(super) async fn generate_text(
 ) -> Result<String, String> {
     match engine {
         Engine::Local(llm) => tokio::task::spawn_blocking(move || {
-            llm.generate(&prompt.system, &prompt.user, prompt.max_tokens, &cancel, |_| {})
+            llm.generate(
+                &prompt.system,
+                &prompt.user,
+                prompt.max_tokens,
+                &cancel,
+                |_| {},
+            )
         })
         .await
         .map_err(|e| e.to_string())?

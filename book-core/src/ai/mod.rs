@@ -121,6 +121,22 @@ pub async fn download_model(
     Ok(final_path)
 }
 
+/// Removes a downloaded model, and any unfinished download of it.
+pub fn delete_model(model: &ModelInfo) -> Result<()> {
+    let path = model_path(model);
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    for file in [path, PathBuf::from(part)] {
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(anyhow::Error::new(e).context(format!("Deleting {}", model.name)));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Downloads `url` to `dest` through a `.part` file, resuming one left by an
 /// earlier attempt. The file only appears at `dest` once all `size` bytes arrived.
 pub async fn download_file(

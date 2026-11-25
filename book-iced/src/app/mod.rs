@@ -12,6 +12,7 @@ use crate::theme;
 
 mod ai;
 mod discover;
+mod downloads;
 mod library;
 mod listing;
 mod nav;
@@ -145,6 +146,7 @@ pub enum Message {
     SpeakNextBlock(usize, usize),
     Ai(ai::AiMessage),
     Voices(voices::VoiceMessage),
+    Storage(downloads::StorageMessage),
     Translation(translation::TranslationMessage),
     TtsBlockFinished {
         generation: usize,
@@ -222,6 +224,7 @@ pub struct MyApp {
     /// Language detected for the open chapter when read-aloud last started.
     pub tts_chapter_language: Option<String>,
     pub voice_library: voices::VoiceLibrary,
+    pub storage: downloads::StorageState,
     pub translation: translation::TranslationState,
     pub tts_state: TtsState,
     pub active_tts_block: Option<usize>,
@@ -315,6 +318,7 @@ impl MyApp {
             tts_voices_by_language: Default::default(),
             tts_chapter_language: None,
             voice_library: Default::default(),
+            storage: Default::default(),
             translation: Default::default(),
             tts_state: TtsState::Stopped,
             active_tts_block: None,
@@ -366,12 +370,15 @@ impl MyApp {
                     Tab::Discover if self.discover_sections.is_empty() => {
                         Task::done(Message::LoadDiscoverData)
                     }
-                    Tab::Settings => self.open_voice_library(),
+                    Tab::Settings => {
+                        Task::batch([self.open_voice_library(), self.refresh_storage()])
+                    }
                     _ => Task::none(),
                 }
             }
             Message::Ai(message) => self.update_ai(message),
             Message::Voices(message) => self.update_voices(message),
+            Message::Storage(message) => self.update_storage(message),
             Message::Translation(message) => self.update_translation(message),
             Message::WindowCloseRequested(id) => {
                 if let Some(manager) = &self.tts_manager {

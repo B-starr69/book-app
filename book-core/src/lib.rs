@@ -4,6 +4,7 @@ pub mod configurable_fetcher;
 pub mod configurable_parser;
 pub mod database;
 pub mod defaults;
+pub mod downloads;
 pub mod epub_reader;
 pub mod fetcher;
 pub mod importer;

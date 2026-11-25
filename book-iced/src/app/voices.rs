@@ -171,13 +171,14 @@ impl MyApp {
                     Ok(pack) => {
                         library.installed = tts::installed_packs();
                         self.refresh_tts_voices();
-                        self.adopt_new_pack(&pack)
+                        let adopt = self.adopt_new_pack(&pack);
+                        Task::batch([adopt, self.refresh_storage()])
                     }
                     Err(e) => {
                         if !e.contains(&book_core::ai::Cancelled.to_string()) {
                             library.error = Some(e);
                         }
-                        Task::none()
+                        self.refresh_storage()
                     }
                 }
             }
@@ -200,7 +201,7 @@ impl MyApp {
                 }
                 library.installed = tts::installed_packs();
                 self.refresh_tts_voices();
-                Task::none()
+                self.refresh_storage()
             }
         }
     }

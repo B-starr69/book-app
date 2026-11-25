@@ -706,13 +706,28 @@ impl MyApp {
                 {
                     self.translation.error = Some(e);
                 }
-                Task::none()
+                self.refresh_storage()
             }
             TranslationMessage::DeleteNllb(model) => {
+                if self
+                    .translation
+                    .nllb_download
+                    .as_ref()
+                    .is_some_and(|d| d.model == model)
+                {
+                    return Task::none();
+                }
+                if self.translation.translator == Translator::Nllb(model)
+                    && let Some(job) = self.translation.job.take()
+                {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+                #[cfg(feature = "local-mt")]
+                self.translation.nllb.unload();
                 if let Err(e) = nllb::delete(model) {
                     self.translation.error = Some(format!("{e:#}"));
                 }
-                Task::none()
+                self.refresh_storage()
             }
         }
     }
