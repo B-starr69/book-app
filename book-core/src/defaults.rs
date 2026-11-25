@@ -44,6 +44,7 @@ fn novelfire_config() -> SourceConfig {
         }),
         browse: None,
         rate_limit: None,
+        language: Some("en".to_string()),
         chapters_list: ActionConfig {
             fetch: FetchMethod::Js,
             parse: ParseMethod::Js,

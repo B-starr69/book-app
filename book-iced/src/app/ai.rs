@@ -60,7 +60,7 @@ pub enum AiBackend {
 
 /// What a job runs on.
 #[derive(Clone)]
-enum Engine {
+pub(super) enum Engine {
     Local(Arc<LocalLlm>),
     Cloud(CloudConfig),
 }
@@ -115,7 +115,7 @@ impl CloudState {
         format!("ai.{}", self.preset().id)
     }
 
-    fn config(&self) -> CloudConfig {
+    pub(super) fn config(&self) -> CloudConfig {
         let base_url = if self.is_custom() {
             self.custom_base_url.trim().to_string()
         } else {
@@ -139,7 +139,7 @@ impl CloudState {
     }
 
     /// Why the provider can't be used yet, if it can't.
-    fn missing(&self) -> Option<&'static str> {
+    pub(super) fn missing(&self) -> Option<&'static str> {
         if self.is_custom() && self.custom_base_url.trim().is_empty() {
             Some("Enter the provider's base URL in Settings.")
         } else if !self.is_custom() && self.api_key.is_none() {
@@ -270,7 +270,7 @@ impl Default for AiState {
 }
 
 impl AiState {
-    fn model(&self) -> &'static ModelInfo {
+    pub(super) fn model(&self) -> &'static ModelInfo {
         ai::model_info(&self.model_id).unwrap_or(&ai::MODELS[0])
     }
 }
@@ -652,12 +652,14 @@ impl MyApp {
                 match result {
                     Ok(engine) => {
                         self.ai.engine = Some(engine);
+                        let translation = self.resume_translation_after_engine(None);
                         match self.ai.pending.take() {
-                            Some(pending) => Task::done(Message::Ai(pending)),
-                            None => Task::none(),
+                            Some(pending) => Task::batch([Task::done(Message::Ai(pending)), translation]),
+                            None => translation,
                         }
                     }
                     Err(e) => {
+                        let _ = self.resume_translation_after_engine(Some(e.clone()));
                         self.ai.pending = None;
                         self.ai.auto_paused = true;
                         self.ai.error = Some(e);
@@ -669,6 +671,7 @@ impl MyApp {
                 self.ai.show_panel = !self.ai.show_panel;
                 if self.ai.show_panel {
                     self.show_tts_panel = false;
+                    self.translation.show_panel = false;
                     return Task::batch([self.load_book_notes(), self.auto_refresh()]);
                 }
                 Task::none()
@@ -860,14 +863,14 @@ impl MyApp {
     }
 
     /// Identifies what wrote a set of notes, stored alongside them.
-    fn engine_id(&self) -> String {
+    pub(super) fn engine_id(&self) -> String {
         match self.ai.backend {
             AiBackend::Local => self.ai.model_id.clone(),
             AiBackend::Cloud => format!("{}:{}", self.ai.cloud.preset().id, self.ai.cloud.model),
         }
     }
 
-    fn load_engine(&mut self) -> Task<Message> {
+    pub(super) fn load_engine(&mut self) -> Task<Message> {
         if self.ai.loading_engine {
             return Task::none();
         }
@@ -1082,6 +1085,19 @@ impl MyApp {
             #[cfg(test)]
             canned_text: HashMap::new(),
         })
+    }
+
+    /// Names of the characters noted so far, for seeding a translation glossary.
+    pub(super) fn known_character_names(&self) -> Vec<String> {
+        let is_current =
+            self.ai.notes_book.is_some() && self.ai.notes_book == self.current_book_key();
+        if !is_current {
+            return Vec::new();
+        }
+        prompts::merge_characters(&self.known_entries())
+            .into_iter()
+            .map(|c| c.name)
+            .collect()
     }
 
     /// `read_entries` plus the series' earlier volumes: everything known about the characters.
@@ -2377,6 +2393,25 @@ async fn read_chapter(
         combined.summary = summary.trim().to_string();
     }
     Ok(combined)
+}
+
+/// Runs one generation without streaming, for work outside the panel.
+pub(super) async fn generate_text(
+    engine: Engine,
+    prompt: prompts::Prompt,
+    cancel: Arc<AtomicBool>,
+) -> Result<String, String> {
+    match engine {
+        Engine::Local(llm) => tokio::task::spawn_blocking(move || {
+            llm.generate(&prompt.system, &prompt.user, prompt.max_tokens, &cancel, |_| {})
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}")),
+        Engine::Cloud(config) => cloud::generate(&config, &prompt, &cancel, |_| {})
+            .await
+            .map_err(|e| format!("{e:#}")),
+    }
 }
 
 /// Runs one generation, streaming pieces as `AiMessage::Token`.

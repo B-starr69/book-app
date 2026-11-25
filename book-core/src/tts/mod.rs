@@ -530,7 +530,8 @@ fn read_varint(bytes: &[u8]) -> Option<(u64, usize)> {
 // Languages
 // ---------------------------------------------------------------------------
 
-const LANGUAGES: &[(&str, &str)] = &[
+/// ISO 639-1 codes and English names of the languages the app knows.
+pub const LANGUAGES: &[(&str, &str)] = &[
     ("af", "Afrikaans"),
     ("ar", "Arabic"),
     ("bg", "Bulgarian"),

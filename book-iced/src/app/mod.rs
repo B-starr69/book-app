@@ -18,6 +18,7 @@ mod nav;
 mod reader;
 mod search;
 mod settings;
+mod translation;
 mod tts;
 mod voices;
 
@@ -144,6 +145,7 @@ pub enum Message {
     SpeakNextBlock(usize, usize),
     Ai(ai::AiMessage),
     Voices(voices::VoiceMessage),
+    Translation(translation::TranslationMessage),
     TtsBlockFinished {
         generation: usize,
         block: usize,
@@ -220,6 +222,7 @@ pub struct MyApp {
     /// Language detected for the open chapter when read-aloud last started.
     pub tts_chapter_language: Option<String>,
     pub voice_library: voices::VoiceLibrary,
+    pub translation: translation::TranslationState,
     pub tts_state: TtsState,
     pub active_tts_block: Option<usize>,
     pub show_tts_panel: bool,
@@ -312,6 +315,7 @@ impl MyApp {
             tts_voices_by_language: Default::default(),
             tts_chapter_language: None,
             voice_library: Default::default(),
+            translation: Default::default(),
             tts_state: TtsState::Stopped,
             active_tts_block: None,
             show_tts_panel: false,
@@ -346,7 +350,11 @@ impl MyApp {
                 self.sources = sources;
                 self.books = books;
                 self.selected_source_id = self.sources.first().map(|s| s.source.id.clone());
-                Task::batch([self.load_ai_settings(), self.load_preferences()])
+                Task::batch([
+                    self.load_ai_settings(),
+                    self.load_preferences(),
+                    self.load_translation_settings(),
+                ])
             }
             Message::TabSelected(tab) => {
                 self.active_tab = tab;
@@ -364,6 +372,7 @@ impl MyApp {
             }
             Message::Ai(message) => self.update_ai(message),
             Message::Voices(message) => self.update_voices(message),
+            Message::Translation(message) => self.update_translation(message),
             Message::WindowCloseRequested(id) => {
                 if let Some(manager) = &self.tts_manager {
                     manager.stop();

@@ -13,6 +13,7 @@ pub mod platform;
 pub mod rate_limit;
 pub mod secrets;
 pub mod storage;
+pub mod translate;
 pub mod tts;
 pub use configurable_parser::ConfigurableParser;
 pub use database::{BookNote, Database, DatabaseMode, TursoConfig};

@@ -513,6 +513,9 @@ pub struct SourceConfig {
     /// How fast the app may send requests to this source. Unlimited when absent.
     #[serde(default)]
     pub rate_limit: Option<RateLimit>,
+    /// Language the source's books are written in (ISO 639-1), when it has one.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 /// At most `requests` requests every `per_seconds` seconds, evenly spaced.

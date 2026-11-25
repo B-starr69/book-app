@@ -453,6 +453,7 @@ impl MyApp {
                                     scroll_task,
                                     self.load_book_notes(),
                                     self.auto_refresh(),
+                                    self.translation_on_chapter_open(),
                                 ];
 
                                 for block in &blocks {
@@ -505,6 +506,7 @@ impl MyApp {
                 self.ai.show_panel = false;
                 self.ai.open_character = None;
                 self.ai.linked_blocks.clear();
+                self.translation_on_reader_close();
                 self.record_open_chapter();
                 let save = self.save_reading_progress();
                 self.active_chapter = None;
@@ -613,7 +615,24 @@ impl MyApp {
 
         for (idx, block) in blocks.iter().enumerate() {
             let is_active_tts = self.active_tts_block == Some(idx);
+            let translated = self.translated_block(idx);
             let block_element: Element<'a, Message> = match block {
+                crate::html_parser::ReaderBlock::Paragraph(_)
+                | crate::html_parser::ReaderBlock::Heading(..)
+                    if translated.is_some() =>
+                {
+                    let color = if is_active_tts {
+                        theme::TEXT_SLATE_50
+                    } else {
+                        theme::TEXT_SLATE_200
+                    };
+                    self.render_translated_block(
+                        block,
+                        translated.unwrap_or_default(),
+                        body_size,
+                        color,
+                    )
+                }
                 crate::html_parser::ReaderBlock::Paragraph(spans) => {
                     let text_color = if is_active_tts {
                         theme::TEXT_SLATE_50
@@ -811,6 +830,7 @@ impl MyApp {
                 space_fill_x(),
                 self.render_font_size_controls(),
                 self.render_ai_toggle_button(),
+                self.render_translate_button(),
                 tts_toggle_btn
             ]
             .spacing(8)
@@ -1359,6 +1379,8 @@ impl MyApp {
             layers = layers.push(card_overlay);
         } else if self.ai.show_panel {
             layers = layers.push(self.render_ai_overlay(is_mobile));
+        } else if self.translation.show_panel {
+            layers = layers.push(self.render_translation_overlay(is_mobile));
         }
         if let Some(card) = self.render_character_card(is_mobile) {
             layers = layers.push(card);

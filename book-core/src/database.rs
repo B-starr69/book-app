@@ -244,7 +244,12 @@ impl Database {
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS ai_ignored_characters (
                 source_id TEXT NOT NULL, book_id TEXT NOT NULL, name TEXT NOT NULL,
-                PRIMARY KEY (source_id, book_id, name));",
+                PRIMARY KEY (source_id, book_id, name));
+             CREATE TABLE IF NOT EXISTS translations (
+                source_id TEXT NOT NULL, book_id TEXT NOT NULL, chapter_id TEXT NOT NULL,
+                language TEXT NOT NULL, engine_id TEXT NOT NULL, blocks TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (source_id, book_id, chapter_id, language));",
             )
             .await?;
         // Notes from before versioning stay readable and simply count as version 0.
@@ -1459,6 +1464,92 @@ impl Database {
     }
 
     // ------------------------------------------------------------------
+    // Translations
+    // ------------------------------------------------------------------
+    pub async fn save_translation(
+        &self,
+        source_id: &str,
+        book_id: &str,
+        chapter_id: &str,
+        language: &str,
+        translation: &crate::translate::ChapterTranslation,
+    ) -> Result<(), libsql::Error> {
+        let blocks = serde_json::to_string(&translation.blocks).unwrap_or_default();
+        self.conn
+            .execute(
+                "INSERT INTO translations
+                 (source_id, book_id, chapter_id, language, engine_id, blocks, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(source_id, book_id, chapter_id, language) DO UPDATE SET
+                   engine_id = excluded.engine_id, blocks = excluded.blocks,
+                   created_at = excluded.created_at",
+                params![
+                    source_id.to_string(),
+                    book_id.to_string(),
+                    chapter_id.to_string(),
+                    language.to_string(),
+                    translation.engine_id.clone(),
+                    blocks,
+                    Utc::now().timestamp()
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_translation(
+        &self,
+        source_id: &str,
+        book_id: &str,
+        chapter_id: &str,
+        language: &str,
+    ) -> Result<Option<crate::translate::ChapterTranslation>, libsql::Error> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT engine_id, blocks FROM translations
+                 WHERE source_id = ?1 AND book_id = ?2 AND chapter_id = ?3 AND language = ?4",
+                params![
+                    source_id.to_string(),
+                    book_id.to_string(),
+                    chapter_id.to_string(),
+                    language.to_string()
+                ],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let blocks: String = row.get(1)?;
+        Ok(Some(crate::translate::ChapterTranslation {
+            engine_id: row.get(0)?,
+            blocks: serde_json::from_str(&blocks).unwrap_or_default(),
+        }))
+    }
+
+    pub async fn delete_translation(
+        &self,
+        source_id: &str,
+        book_id: &str,
+        chapter_id: &str,
+        language: &str,
+    ) -> Result<(), libsql::Error> {
+        self.conn
+            .execute(
+                "DELETE FROM translations
+                 WHERE source_id = ?1 AND book_id = ?2 AND chapter_id = ?3 AND language = ?4",
+                params![
+                    source_id.to_string(),
+                    book_id.to_string(),
+                    chapter_id.to_string(),
+                    language.to_string()
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
     // App settings
     // ------------------------------------------------------------------
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>, libsql::Error> {
@@ -1697,6 +1788,29 @@ mod tests {
         }
 
         drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn test_translation_round_trips() {
+        let path = "translation-test.db";
+        let _ = std::fs::remove_file(path);
+        let db = Database::new(DatabaseMode::Local {
+            path: path.to_string(),
+        })
+        .await
+        .unwrap();
+        let mut translation = crate::translate::ChapterTranslation::new(3, "qwen");
+        translation.blocks[0] = Some("Hello".into());
+        db.save_translation("src", "book", "ch1", "en", &translation)
+            .await
+            .unwrap();
+        let stored = db.get_translation("src", "book", "ch1", "en").await.unwrap();
+        assert_eq!(stored, Some(translation));
+        assert_eq!(db.get_translation("src", "book", "ch1", "fr").await.unwrap(), None);
+        db.delete_translation("src", "book", "ch1", "en").await.unwrap();
+        assert_eq!(db.get_translation("src", "book", "ch1", "en").await.unwrap(), None);
+        drop(db);
         let _ = std::fs::remove_file(path);
     }
 

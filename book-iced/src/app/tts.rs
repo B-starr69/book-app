@@ -130,7 +130,16 @@ impl MyApp {
         let Some((_, blocks)) = &self.active_chapter else {
             return;
         };
-        let language = book_core::tts::detect_language(&sample_text(blocks)).map(str::to_string);
+        // When a translation is shown, read-aloud speaks it, so match its language.
+        let sample = if self.showing_translation() {
+            (0..blocks.len().min(40))
+                .map(|i| self.spoken_block_text(i))
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            sample_text(blocks)
+        };
+        let language = book_core::tts::detect_language(&sample).map(str::to_string);
         self.tts_chapter_language = language.clone();
         if self.tts_provider != crate::tts_manager::TtsProvider::OnDevice {
             return;
@@ -218,6 +227,7 @@ impl MyApp {
                 self.show_tts_panel = !self.show_tts_panel;
                 if self.show_tts_panel {
                     self.ai.show_panel = false;
+                    self.translation.show_panel = false;
                     self.refresh_tts_voices();
                     self.match_voice_to_chapter();
                 }
@@ -404,14 +414,14 @@ impl MyApp {
                     return Task::none();
                 }
 
-                let text = tts_block_text(&blocks[idx]);
+                let text = self.spoken_block_text(idx);
                 if text.is_empty() {
                     return Task::done(Message::SpeakNextBlock(generation, idx + 1));
                 }
 
                 let total_blocks = blocks.len();
                 let next = (idx + 1..total_blocks)
-                    .map(|i| (i, tts_block_text(&blocks[i])))
+                    .map(|i| (i, self.spoken_block_text(i)))
                     .find(|(_, t)| !t.is_empty());
 
                 self.active_tts_block = Some(idx);
