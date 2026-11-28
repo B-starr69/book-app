@@ -1167,19 +1167,21 @@ impl Database {
         Ok(notes)
     }
 
-    /// Chapters of a book whose stored notes came from an older version of the notes prompt,
-    /// with the version they did come from.
+    /// Chapters of a book whose stored notes came from a version of the notes prompt older than
+    /// `min_version`, with the version they did come from. The reading assistant passes
+    /// `ASSISTANT_NOTES_VERSION`, translation `NOTES_VERSION`.
     pub async fn get_outdated_note_chapters(
         &self,
         source_id: &str,
         book_id: &str,
+        min_version: i64,
     ) -> Result<HashMap<String, i64>, libsql::Error> {
         let mut rows = self
             .conn
             .query(
                 "SELECT chapter_id, notes_version FROM ai_chapter_notes
                  WHERE source_id = ?1 AND book_id = ?2 AND notes_version < ?3",
-                params![source_id.to_string(), book_id.to_string(), NOTES_VERSION],
+                params![source_id.to_string(), book_id.to_string(), min_version],
             )
             .await?;
         let mut outdated = HashMap::new();
@@ -2204,8 +2206,35 @@ mod tests {
             )
             .await
             .unwrap();
-        let outdated = database.get_outdated_note_chapters("s", "b").await.unwrap();
+        let outdated = database
+            .get_outdated_note_chapters("s", "b", NOTES_VERSION)
+            .await
+            .unwrap();
         assert_eq!(outdated, HashMap::from([("old".to_string(), 0)]));
+
+        // Notes from before gender was recorded do for the assistant, not for translation.
+        database
+            .conn
+            .execute(
+                "UPDATE ai_chapter_notes SET notes_version = 3 WHERE chapter_id = 'new'",
+                (),
+            )
+            .await
+            .unwrap();
+        let for_translation = database
+            .get_outdated_note_chapters("s", "b", NOTES_VERSION)
+            .await
+            .unwrap();
+        assert!(for_translation.contains_key("new"));
+        let for_assistant = database
+            .get_outdated_note_chapters("s", "b", crate::ai::prompts::ASSISTANT_NOTES_VERSION)
+            .await
+            .unwrap();
+        assert_eq!(for_assistant, HashMap::from([("old".to_string(), 0)]));
+        database
+            .save_chapter_notes("s", "b", "new", "m", &ChapterNotes::default())
+            .await
+            .unwrap();
 
         // Saving again brings it up to date, and reopening doesn't redo the migration.
         database
@@ -2219,7 +2248,7 @@ mod tests {
         .await
         .unwrap();
         assert!(reopened
-            .get_outdated_note_chapters("s", "b")
+            .get_outdated_note_chapters("s", "b", NOTES_VERSION)
             .await
             .unwrap()
             .is_empty());

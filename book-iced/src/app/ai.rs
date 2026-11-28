@@ -932,7 +932,11 @@ impl MyApp {
                     .await
                     .unwrap_or_default();
                 let outdated = db
-                    .get_outdated_note_chapters(source_id, book_id)
+                    .get_outdated_note_chapters(
+                        source_id,
+                        book_id,
+                        prompts::ASSISTANT_NOTES_VERSION,
+                    )
                     .await
                     .unwrap_or_default();
                 let ignored = db
@@ -2662,6 +2666,7 @@ mod character_tests {
             characters: vec![CharacterNote {
                 name: name.to_string(),
                 note: format!("{name} note"),
+                ..Default::default()
             }],
         }
     }
@@ -2696,6 +2701,8 @@ mod character_tests {
             name: "Emilia".to_string(),
             notes: Vec::new(),
             chapters: Vec::new(),
+            original: String::new(),
+            gender: prompts::Gender::Unknown,
         }])
         .unwrap();
         let spans = [
@@ -2897,7 +2904,7 @@ mod character_tests {
         let names: Vec<_> = stored["c2"].characters.iter().map(|c| &c.name).collect();
         assert_eq!(names, ["Felt", "Rom"]);
         assert!(
-            db.get_outdated_note_chapters(&key.0, &key.1)
+            db.get_outdated_note_chapters(&key.0, &key.1, prompts::NOTES_VERSION)
                 .await
                 .unwrap()
                 .is_empty()
@@ -2945,6 +2952,7 @@ mod character_tests {
                 .map(|name| CharacterNote {
                     name: name.to_string(),
                     note: "x".to_string(),
+                    ..Default::default()
                 })
                 .to_vec(),
         };

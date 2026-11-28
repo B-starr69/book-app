@@ -15,10 +15,79 @@ pub struct Prompt {
     pub max_tokens: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct CharacterNote {
     pub name: String,
     pub note: String,
+    /// The name exactly as the chapter writes it, when that differs from `name`: 林雷 for
+    /// "Lin Lei". Empty when the text writes it as `name`. Translation finds names by this.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub original: String,
+    #[serde(default)]
+    pub gender: Gender,
+}
+
+impl CharacterNote {
+    /// How the chapter text spells this name.
+    pub fn spelling_in_text(&self) -> &str {
+        if self.original.is_empty() {
+            &self.name
+        } else {
+            &self.original
+        }
+    }
+}
+
+/// A character's gender as the text gives it. Translation into gendered languages needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Gender {
+    #[default]
+    Unknown,
+    Male,
+    Female,
+}
+
+impl Gender {
+    /// Reads the words models use for it: "he", "female", "M". `None` when it isn't one.
+    fn parse(word: &str) -> Option<Self> {
+        Some(match word.trim().to_lowercase().as_str() {
+            "he" | "him" | "male" | "m" | "man" | "boy" => Gender::Male,
+            "she" | "her" | "female" | "f" | "woman" | "girl" => Gender::Female,
+            "unknown" | "?" | "unclear" | "they" | "n/a" | "none" => Gender::Unknown,
+            _ => return None,
+        })
+    }
+
+    /// Combines two readings of one person: a known gender beats an unknown one.
+    fn or(self, other: Gender) -> Gender {
+        if self == Gender::Unknown {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// Whether a text is mostly in a script without capital letters (Chinese, Japanese, Arabic...),
+/// where names can't be told apart by spelling.
+pub fn is_caseless(text: &str) -> bool {
+    let (mut cased, mut caseless) = (0usize, 0usize);
+    for c in text.chars().filter(|c| c.is_alphabetic()) {
+        if c.is_uppercase() || c.is_lowercase() {
+            cased += 1;
+        } else {
+            caseless += 1;
+        }
+    }
+    caseless > cased
+}
+
+/// Whether a name starts the way names do: with a capital, or in a script without capitals.
+fn starts_like_a_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_uppercase() || (c.is_alphabetic() && !c.is_lowercase()))
 }
 
 /// What one pass over a chapter produces; stored per chapter.
@@ -30,8 +99,13 @@ pub struct ChapterNotes {
 
 /// Bump when chapter notes get meaningfully better, so older ones are redone. Version 2 is the
 /// first to read long chapters whole; before it most of their characters were missed. Version 3
-/// filters out entries that aren't people.
-pub const NOTES_VERSION: i64 = 3;
+/// filters out entries that aren't people. Version 4 records each character's gender and how the
+/// text spells their name, and keeps characters in scripts without capitals.
+pub const NOTES_VERSION: i64 = 4;
+/// The oldest notes the reading assistant uses as they are. Version 4 only added what
+/// translation needs, so the assistant doesn't reread chapters for it; translation asks for
+/// `NOTES_VERSION`.
+pub const ASSISTANT_NOTES_VERSION: i64 = 3;
 /// Notes from this version on only need filtering again when outdated, not rereading.
 pub const FIRST_WHOLE_CHAPTER_VERSION: i64 = 2;
 
@@ -172,14 +246,22 @@ pub fn real_characters(
     chapter_title: &str,
     chapter_text: &str,
 ) -> Vec<CharacterNote> {
+    // Without capitals, spelling can't single out names, but a name has to be in the text.
+    let caseless = is_caseless(chapter_text);
     let stats = word_stats(chapter_text);
     characters
         .into_iter()
         .filter(|c| {
-            names_someone(&c.name, &stats)
+            let spelling = c.spelling_in_text();
+            let named = if caseless {
+                !spelling.is_empty() && chapter_text.contains(spelling)
+            } else {
+                names_someone(&c.name, &stats)
+            };
+            named
                 && !note_rules_out_person(&c.note)
                 // A title repeated in the text is spelled just like a name.
-                && !chapter_title.contains(c.name.as_str())
+                && !chapter_title.contains(spelling)
         })
         .collect()
 }
@@ -357,8 +439,15 @@ pub fn combine_chapter_parts(parts: Vec<ChapterNotes>) -> ChapterNotes {
                 .position(|c| character.notes.first() == Some(&c.note))
                 .unwrap_or(usize::MAX);
             let note = character.notes.join(" ");
-            let name = character.name;
-            (first_seen, CharacterNote { name, note })
+            (
+                first_seen,
+                CharacterNote {
+                    name: character.name,
+                    note,
+                    original: character.original,
+                    gender: character.gender,
+                },
+            )
         })
         .collect();
     characters.sort_by_key(|(first_seen, _)| *first_seen);
@@ -397,6 +486,22 @@ pub fn chapter_notes(chapter_title: &str, chapter_text: &str) -> Prompt {
             names.join(", ")
         )
     };
+    // Names written without Latin letters also need their spelling in the text, which is how
+    // translation finds them; in Latin text the name already is that spelling.
+    let (line, spelling_rule) = if is_caseless(chapter_text) {
+        (
+            "- <Name in English letters> [<the name exactly as written in the chapter>] \
+             (<he, she or unknown>): <who they are and what they do in this chapter, one sentence>",
+            "Write each name in English letters, then in square brackets copy it exactly as the \
+             chapter writes it, in the chapter's own script.\n",
+        )
+    } else {
+        (
+            "- <Name> (<he, she or unknown>): <who they are and what they do in this chapter, \
+             one sentence>",
+            "",
+        )
+    };
     Prompt {
         system: SYSTEM.into(),
         // The instructions come first because the local backend cuts over-long prompts from the
@@ -404,12 +509,13 @@ pub fn chapter_notes(chapter_title: &str, chapter_text: &str) -> Prompt {
         user: format!(
             "Write notes on the chapter below in exactly this format:\n\n\
              SUMMARY:\n<4 to 6 sentences covering the main events, in past tense>\n\n\
-             CHARACTERS:\n- <Name>: <who they are and what they do in this chapter, one sentence>\n\n\
+             CHARACTERS:\n{line}\n\n\
              Give every named character their own line: not only the main character, but also \
              side characters, people who appear briefly and people who are only talked about. \
              A name is what people in the story call them. Leave out unnamed people and \
              descriptions like \"two thugs\" or \"the silver-haired girl\", and leave out places. \
-             Use he or she only if the text does.\n\
+             Use he or she only if the text does; otherwise write unknown.\n\
+             {spelling_rule}\
              {hint}\n\
              Chapter title: {chapter_title}\n\n<chapter>\n{chapter_text}\n</chapter>\n\n\
              Now write the SUMMARY and the CHARACTERS list."
@@ -593,6 +699,10 @@ pub struct MergedCharacter {
     pub notes: Vec<String>,
     /// Title of the chapter each entry of `notes` came from.
     pub chapters: Vec<String>,
+    /// The first spelling in the text that differs from `name`, as in `CharacterNote`.
+    pub original: String,
+    /// The first gender the notes give.
+    pub gender: Gender,
 }
 
 /// Groups per-chapter character notes by person, most frequently mentioned first. Name variants
@@ -620,8 +730,14 @@ pub fn merge_characters(entries: &[ChapterNotesEntry]) -> Vec<MergedCharacter> {
                     name: character.name.trim().to_string(),
                     notes: Vec::new(),
                     chapters: Vec::new(),
+                    original: String::new(),
+                    gender: Gender::Unknown,
                 }
             });
+            if slot.original.is_empty() {
+                slot.original = character.original.clone();
+            }
+            slot.gender = slot.gender.or(character.gender);
             // The fullest spelling seen is the one to show.
             if character.name.split_whitespace().count() > slot.name.split_whitespace().count() {
                 slot.name = character.name.trim().to_string();
@@ -792,16 +908,21 @@ pub fn parse_character_lines(text: &str) -> Vec<CharacterNote> {
                     c.is_ascii_digit() || matches!(c, '-' | '*' | '•' | '.' | ')' | ' ')
                 })
                 .trim_start();
-            let (name, note) = line.split_once(':').or_else(|| {
+            // The first colon, either width: Chinese replies often use `：`.
+            let colon = line
+                .char_indices()
+                .find(|(_, c)| matches!(c, ':' | '：'))
+                .map(|(at, c)| (&line[..at], &line[at + c.len_utf8()..]));
+            let (name, note) = colon.or_else(|| {
                 [" - ", " – ", " — "]
                     .iter()
                     .find_map(|separator| line.split_once(separator))
             })?;
-            let name = name.trim().trim_matches('*').trim();
+            let (name, original, gender) = split_name_details(name);
             let note = note.trim().trim_start_matches('*').trim();
             let not_a_name = name.is_empty()
                 || name.split_whitespace().count() > 5
-                || !name.chars().next().is_some_and(char::is_uppercase)
+                || !starts_like_a_name(&name)
                 || {
                     let lower = name.to_lowercase();
                     lower == "none" || lower == "n/a" || lower.starts_with("unnamed")
@@ -810,11 +931,51 @@ pub fn parse_character_lines(text: &str) -> Vec<CharacterNote> {
                 return None;
             }
             Some(CharacterNote {
-                name: name.to_string(),
+                name,
                 note: note.to_string(),
+                original,
+                gender,
             })
         })
         .collect()
+}
+
+/// Splits `Lin Lei [林雷] (he)` into the name, its spelling in the text and the gender. Brackets
+/// and parentheses may come in either order and either width; parentheses that don't hold a
+/// gender stay part of the name.
+fn split_name_details(raw: &str) -> (String, String, Gender) {
+    static BRACKETS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\[【]([^\]】]*)[\]】]").unwrap());
+    static PARENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[(（]([^)）]*)[)）]").unwrap());
+    let clean = |s: &str| s.trim().trim_matches('*').trim().to_string();
+
+    let mut original = String::new();
+    let without_brackets = BRACKETS.replace_all(raw, |caps: &regex::Captures| {
+        if original.is_empty() {
+            original = clean(&caps[1]);
+        }
+        String::new()
+    });
+    let mut gender = Gender::Unknown;
+    let without_gender =
+        PARENS.replace_all(
+            &without_brackets,
+            |caps: &regex::Captures| match Gender::parse(&caps[1]) {
+                Some(found) => {
+                    gender = gender.or(found);
+                    String::new()
+                }
+                None => caps[0].to_string(),
+            },
+        );
+    let mut name = clean(&without_gender);
+    if name.is_empty() {
+        name = std::mem::take(&mut original);
+    }
+    if original == name {
+        original.clear();
+    }
+    (name, original, gender)
 }
 
 fn clean_markdown(text: &str) -> String {
@@ -836,6 +997,7 @@ mod tests {
                     .map(|(n, d)| CharacterNote {
                         name: (*n).into(),
                         note: (*d).into(),
+                        ..Default::default()
                     })
                     .collect(),
             },
@@ -988,6 +1150,7 @@ mod tests {
         let character = |name: &str| CharacterNote {
             name: name.to_string(),
             note: "x".to_string(),
+            ..Default::default()
         };
         let kept = real_characters(
             vec![character("Struggle Too Late"), character("Puck")],
@@ -1003,6 +1166,7 @@ mod tests {
             let character = CharacterNote {
                 name: "Puck".to_string(),
                 note: note.to_string(),
+                ..Default::default()
             };
             !real_characters(vec![character], "Chapter 1", PROSE).is_empty()
         };
@@ -1050,6 +1214,129 @@ mod tests {
         let names: Vec<_> = notes.characters.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["Emilia", "Puck", "Felt"]);
         assert_eq!(notes.characters[2].note, "a thief.");
+    }
+
+    #[test]
+    fn parses_gender_and_the_spelling_in_the_text() {
+        let reply = "SUMMARY:\n林雷找到了戒指。\n\nCHARACTERS:\n\
+                     - Lin Lei [林雷] (he): a boy who finds a ring.\n\
+                     - **Hogg** (male): Linley's father.\n\
+                     - Delia（she）【迪莉娅】：a girl he meets.\n\
+                     - 德林 (unknown): an old ghost.\n\
+                     - Old Wang (the butcher): sells meat.\n\
+                     - Puck: a cat spirit.\n";
+        let notes = parse_chapter_notes(reply);
+        let got: Vec<_> = notes
+            .characters
+            .iter()
+            .map(|c| (c.name.as_str(), c.original.as_str(), c.gender))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Lin Lei", "林雷", Gender::Male),
+                ("Hogg", "", Gender::Male),
+                ("Delia", "迪莉娅", Gender::Female),
+                // Written only in the text's script: that's already its spelling there.
+                ("德林", "", Gender::Unknown),
+                // Parentheses that aren't a gender are part of how it's written.
+                ("Old Wang (the butcher)", "", Gender::Unknown),
+                ("Puck", "", Gender::Unknown),
+            ]
+        );
+        assert_eq!(notes.characters[2].note, "a girl he meets.");
+        assert_eq!(notes.characters[0].spelling_in_text(), "林雷");
+        assert_eq!(notes.characters[3].spelling_in_text(), "德林");
+    }
+
+    #[test]
+    fn notes_stored_before_gender_still_load() {
+        let old = r#"[{"name":"Linley","note":"a boy"}]"#;
+        let characters: Vec<CharacterNote> = serde_json::from_str(old).unwrap();
+        assert_eq!(characters[0].gender, Gender::Unknown);
+        assert_eq!(characters[0].original, "");
+        let new = CharacterNote {
+            name: "Lin Lei".into(),
+            note: "a boy".into(),
+            original: "林雷".into(),
+            gender: Gender::Male,
+        };
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains(r#""gender":"male""#), "{json}");
+        assert_eq!(serde_json::from_str::<CharacterNote>(&json).unwrap(), new);
+    }
+
+    #[test]
+    fn characters_in_scripts_without_capitals_are_kept_when_in_the_text() {
+        let text = "林雷走进了房间。德林看着他，说：“你来了。”";
+        let note = |name: &str, original: &str| CharacterNote {
+            name: name.into(),
+            note: "x".into(),
+            original: original.into(),
+            ..Default::default()
+        };
+        let kept = real_characters(
+            vec![
+                note("Lin Lei", "林雷"),
+                note("德林", ""),
+                // Made up by the model: nowhere in the chapter.
+                note("Hogg", "霍格"),
+                note("Delia", ""),
+            ],
+            "第一章",
+            text,
+        );
+        let names: Vec<_> = kept.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Lin Lei", "德林"]);
+    }
+
+    #[test]
+    fn only_text_without_capitals_is_asked_for_its_spelling() {
+        assert!(is_caseless(
+            "林雷走进了房间，看见德林站在窗边。他说：“OK。”"
+        ));
+        assert!(is_caseless("قال ليلي مرحبا"));
+        assert!(!is_caseless("Linley walked in. 林雷"));
+        let chinese = chapter_notes("第一章", "林雷走进了房间。");
+        assert!(chinese.user.contains("[<the name exactly as written"));
+        assert!(chinese.user.contains("he, she or unknown"));
+        let english = chapter_notes("Chapter 1", "Linley walked in.");
+        assert!(!english.user.contains("[<the name"));
+        assert!(english.user.contains("he, she or unknown"));
+    }
+
+    #[test]
+    fn merging_keeps_the_first_spelling_and_known_gender() {
+        let note = |name: &str, original: &str, gender: Gender| CharacterNote {
+            name: name.into(),
+            note: "x".into(),
+            original: original.into(),
+            gender,
+        };
+        let entries = [
+            ChapterNotesEntry {
+                chapter_title: "1".into(),
+                notes: ChapterNotes {
+                    summary: String::new(),
+                    characters: vec![note("Lin Lei", "", Gender::Unknown)],
+                },
+            },
+            ChapterNotesEntry {
+                chapter_title: "2".into(),
+                notes: ChapterNotes {
+                    summary: String::new(),
+                    characters: vec![note("Lin Lei", "林雷", Gender::Male)],
+                },
+            },
+        ];
+        let merged = merge_characters(&entries);
+        assert_eq!(merged[0].original, "林雷");
+        assert_eq!(merged[0].gender, Gender::Male);
+
+        // A long chapter read in parts keeps them too.
+        let combined = combine_chapter_parts(entries.into_iter().map(|e| e.notes).collect());
+        assert_eq!(combined.characters[0].original, "林雷");
+        assert_eq!(combined.characters[0].gender, Gender::Male);
     }
 
     #[test]
