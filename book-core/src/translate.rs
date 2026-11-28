@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::ai::prompts::Prompt;
+use crate::ai::prompts::{Gender, MergedCharacter, Prompt};
 use crate::tts::language_name;
 
 /// A chapter's translation into one language, as stored.
@@ -34,19 +34,47 @@ impl ChapterTranslation {
 }
 
 /// A term and how to render it in the target language.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GlossaryEntry {
+    /// As the source text writes it.
     pub term: String,
+    /// Empty for a term the reader removed, so it isn't filled in again.
     pub translation: String,
+    /// For names: lets gendered languages agree with the character.
+    #[serde(default)]
+    pub gender: Gender,
+    /// Set by the reader rather than filled in from the notes; never overwritten by them.
+    #[serde(default)]
+    pub edited: bool,
 }
 
-/// Reads `term = translation` lines; blank lines and `#` comments are skipped.
-/// A term without `=` is kept as is.
+impl GlossaryEntry {
+    /// False for a term the reader removed.
+    pub fn is_used(&self) -> bool {
+        !self.translation.is_empty()
+    }
+}
+
+/// Reads `term = translation` lines, with an optional `(he)` or `(she)` at the
+/// end; blank lines and `#` comments are skipped. A term without `=` is kept as is.
 pub fn parse_glossary(text: &str) -> Vec<GlossaryEntry> {
+    static GENDER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\s*[(（]([^)）]*)[)）]\s*$").unwrap());
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .filter_map(|line| {
+            let mut gender = Gender::Unknown;
+            let line = match GENDER.captures(line) {
+                Some(caps) => match Gender::parse(&caps[1]) {
+                    Some(found) => {
+                        gender = found;
+                        &line[..caps.get(0).unwrap().start()]
+                    }
+                    None => line,
+                },
+                None => line,
+            };
             let (term, translation) = match line.split_once('=') {
                 Some((t, r)) => (t.trim(), r.trim()),
                 None => (line, line),
@@ -59,17 +87,208 @@ pub fn parse_glossary(text: &str) -> Vec<GlossaryEntry> {
                     translation
                 }
                 .to_string(),
+                gender,
+                edited: false,
             })
         })
         .collect()
 }
 
+/// The glossary as the reader edits it: removed terms are left out.
 pub fn format_glossary(entries: &[GlossaryEntry]) -> String {
     entries
         .iter()
-        .map(|e| format!("{} = {}", e.term, e.translation))
+        .filter(|e| e.is_used())
+        .map(|e| {
+            let gender = match e.gender {
+                Gender::Male => " (he)",
+                Gender::Female => " (she)",
+                Gender::Unknown => "",
+            };
+            format!("{} = {}{gender}", e.term, e.translation)
+        })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// What saving the edited glossary text changes, against the stored entries: changed and new
+/// lines, and removed terms (with an empty translation). All of them count as the reader's.
+pub fn glossary_edits(stored: &[GlossaryEntry], text: &str) -> Vec<GlossaryEntry> {
+    let lines = parse_glossary(text);
+    let mut edits: Vec<GlossaryEntry> = lines
+        .iter()
+        .filter(|line| {
+            !stored.iter().any(|s| {
+                s.term == line.term && s.translation == line.translation && s.gender == line.gender
+            })
+        })
+        .map(|line| GlossaryEntry {
+            edited: true,
+            ..line.clone()
+        })
+        .collect();
+    edits.extend(
+        stored
+            .iter()
+            .filter(|s| s.is_used() && !lines.iter().any(|line| line.term == s.term))
+            .map(|s| GlossaryEntry {
+                term: s.term.clone(),
+                edited: true,
+                ..GlossaryEntry::default()
+            }),
+    );
+    edits
+}
+
+/// A character the glossary doesn't have yet, whose name the language model has to write in the
+/// target language's script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameToTranslate {
+    pub term: String,
+    /// The name in English letters, from the notes.
+    pub name: String,
+    pub gender: Gender,
+    /// What the notes say about them, to help tell names apart.
+    pub note: String,
+}
+
+/// How the glossary catches up with the characters noted so far.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GlossaryUpdate {
+    /// Entries to save as they are: names that only need copying into a target written in the
+    /// same letters as the notes, and newly known genders for entries filled in earlier.
+    pub ready: Vec<GlossaryEntry>,
+    /// Names the language model has to write in the target's script.
+    pub to_translate: Vec<NameToTranslate>,
+}
+
+/// Compares the characters noted so far with the glossary for language `to`. Terms the glossary
+/// has, removed ones included, are never added again; the reader's own entries are never changed.
+pub fn glossary_update(
+    characters: &[MergedCharacter],
+    glossary: &[GlossaryEntry],
+    to: &str,
+) -> GlossaryUpdate {
+    let mut update = GlossaryUpdate::default();
+    let mut seen: Vec<&str> = Vec::new();
+    for character in characters {
+        let term = character.spelling_in_text().trim();
+        if term.is_empty() || seen.contains(&term) {
+            continue;
+        }
+        seen.push(term);
+        if let Some(existing) = glossary.iter().find(|e| e.term == term) {
+            let learned_gender = !existing.edited
+                && existing.is_used()
+                && existing.gender == Gender::Unknown
+                && character.gender != Gender::Unknown;
+            if learned_gender {
+                update.ready.push(GlossaryEntry {
+                    gender: character.gender,
+                    ..existing.clone()
+                });
+            }
+            continue;
+        }
+        // Already in the target's letters: the English-letters name, or the original itself
+        // (Chinese names into Japanese).
+        let as_written = [character.name.trim(), term]
+            .into_iter()
+            .find(|spelling| writes_like(spelling, to));
+        if let Some(translation) = as_written {
+            update.ready.push(GlossaryEntry {
+                term: term.to_string(),
+                translation: translation.to_string(),
+                gender: character.gender,
+                edited: false,
+            });
+        } else {
+            update.to_translate.push(NameToTranslate {
+                term: term.to_string(),
+                name: character.name.trim().to_string(),
+                gender: character.gender,
+                note: character.notes.first().cloned().unwrap_or_default(),
+            });
+        }
+    }
+    update
+}
+
+/// Whether `name` is already written in the script language `to` uses.
+fn writes_like(name: &str, to: &str) -> bool {
+    let Some(script) = main_script(name) else {
+        return false;
+    };
+    match to {
+        "ja" => matches!(script, Script::Han | Script::Kana),
+        _ => language_script(to) == script,
+    }
+}
+
+/// How many names go in one request: enough to be quick, few enough for a small model to answer
+/// every one.
+pub const NAMES_PER_PROMPT: usize = 25;
+
+/// Asks for the target-language spelling of up to `NAMES_PER_PROMPT` names.
+pub fn name_translation_prompt(names: &[NameToTranslate], to: &str) -> Prompt {
+    let target = language_name(to);
+    let mut list = String::new();
+    for name in names {
+        let gender = match name.gender {
+            Gender::Male => "he",
+            Gender::Female => "she",
+            Gender::Unknown => "unknown",
+        };
+        list.push_str(&format!(
+            "- {} ({}, {gender}): {}\n",
+            name.term, name.name, name.note
+        ));
+    }
+    Prompt {
+        system: format!(
+            "You are a literary translator into {target}. You write characters' names the way \
+             {target} translations of novels write them."
+        ),
+        user: format!(
+            "These are characters in a novel: each name as the original writes it, then in \
+             English letters, their gender and who they are.\n\n{list}\n\
+             Write each name in {target}: the usual {target} form if the name has one, \
+             otherwise how it sounds, in {target} script. Reply with one line per name in \
+             exactly this form, and nothing else:\n\
+             <name as the original writes it> = <name in {target}>"
+        ),
+        max_tokens: 24 * names.len() + 32,
+    }
+}
+
+/// Reads the reply to `name_translation_prompt`, keeping only the names that were asked for and
+/// came back in the target's script.
+pub fn parse_name_translations(
+    reply: &str,
+    names: &[NameToTranslate],
+    to: &str,
+) -> Vec<GlossaryEntry> {
+    let mut entries: Vec<GlossaryEntry> = Vec::new();
+    for line in parse_glossary(reply) {
+        let term = line.term.trim_start_matches(['-', '*', ' ']).trim();
+        let translation = line.translation.trim_matches(['*', '"', ' ']);
+        let Some(asked) = names.iter().find(|n| n.term == term) else {
+            continue;
+        };
+        if entries.iter().any(|e| e.term == asked.term)
+            || translation == asked.term
+            || !writes_like(translation, to)
+        {
+            continue;
+        }
+        entries.push(GlossaryEntry {
+            term: asked.term.clone(),
+            translation: translation.to_string(),
+            gender: asked.gender,
+            edited: false,
+        });
+    }
+    entries
 }
 
 /// How much source text one request carries. Small local models lose track of
@@ -137,7 +356,7 @@ pub fn translation_prompt(
     };
     let used: Vec<&GlossaryEntry> = glossary
         .iter()
-        .filter(|e| batch.iter().any(|(_, text)| text.contains(&e.term)))
+        .filter(|e| e.is_used() && batch.iter().any(|(_, text)| text.contains(&e.term)))
         .collect();
     if !used.is_empty() {
         user.push_str("Always translate these terms exactly like this:\n");
@@ -361,15 +580,163 @@ mod tests {
             [
                 GlossaryEntry {
                     term: "Linley".into(),
-                    translation: "Linley".into()
+                    translation: "Linley".into(),
+                    ..Default::default()
                 },
                 GlossaryEntry {
                     term: "Magus".into(),
-                    translation: "Mage".into()
+                    translation: "Mage".into(),
+                    ..Default::default()
                 },
             ]
         );
         assert_eq!(format_glossary(&entries), "Linley = Linley\nMagus = Mage");
+    }
+
+    fn entry(term: &str, translation: &str, gender: Gender, edited: bool) -> GlossaryEntry {
+        GlossaryEntry {
+            term: term.into(),
+            translation: translation.into(),
+            gender,
+            edited,
+        }
+    }
+
+    fn character(name: &str, original: &str, gender: Gender) -> MergedCharacter {
+        MergedCharacter {
+            name: name.into(),
+            notes: vec![format!("{name} note")],
+            chapters: Vec::new(),
+            original: original.into(),
+            gender,
+        }
+    }
+
+    #[test]
+    fn glossary_lines_carry_gender_both_ways() {
+        let entries = parse_glossary(
+            "林雷 = Linley (he)
+迪莉娅 = Delia（she）
+Magus = Mage (rank)",
+        );
+        assert_eq!(
+            entries,
+            [
+                entry("林雷", "Linley", Gender::Male, false),
+                entry("迪莉娅", "Delia", Gender::Female, false),
+                // Not a gender: part of the translation.
+                entry("Magus", "Mage (rank)", Gender::Unknown, false),
+            ]
+        );
+        let text = format_glossary(&entries);
+        assert_eq!(
+            text,
+            "林雷 = Linley (he)\n迪莉娅 = Delia (she)\nMagus = Mage (rank)"
+        );
+        assert_eq!(parse_glossary(&text), entries);
+    }
+
+    #[test]
+    fn removed_terms_are_hidden_and_skipped() {
+        let entries = [
+            entry("林雷", "Linley", Gender::Male, false),
+            entry("德林", "", Gender::Unknown, true),
+        ];
+        assert_eq!(format_glossary(&entries), "林雷 = Linley (he)");
+        let batch = [(0, "林雷和德林说话。".to_string())];
+        let prompt = translation_prompt(&batch, Some("zh"), "en", &entries);
+        assert!(prompt.user.contains("林雷 → Linley"));
+        assert!(!prompt.user.contains("德林 →"));
+    }
+
+    #[test]
+    fn saving_the_editor_records_only_what_the_reader_changed() {
+        let stored = [
+            entry("林雷", "Linley", Gender::Male, false),
+            entry("德林", "Doehring", Gender::Unknown, false),
+            entry("希尔曼", "Hillman", Gender::Male, false),
+        ];
+        // Linley untouched, Doehring renamed, Hillman deleted, Delia added.
+        let text = "林雷 = Linley (he)\n德林 = Delling\n迪莉娅 = Delia (she)";
+        let edits = glossary_edits(&stored, text);
+        assert_eq!(
+            edits,
+            [
+                entry("德林", "Delling", Gender::Unknown, true),
+                entry("迪莉娅", "Delia", Gender::Female, true),
+                entry("希尔曼", "", Gender::Unknown, true),
+            ]
+        );
+        assert!(glossary_edits(&stored, &format_glossary(&stored)).is_empty());
+    }
+
+    #[test]
+    fn notes_fill_the_glossary_without_overriding_the_reader() {
+        let characters = [
+            character("Lin Lei", "林雷", Gender::Male),
+            character("Delia", "迪莉娅", Gender::Female),
+            character("Hillman", "希尔曼", Gender::Male),
+            character("Doehring", "德林", Gender::Male),
+            character("Wharton", "沃顿", Gender::Male),
+        ];
+        let glossary = [
+            // Filled in before the notes knew Delia's gender.
+            entry("迪莉娅", "Delia", Gender::Unknown, false),
+            // The reader's choices stand, removals included.
+            entry("希尔曼", "Hillman Sr", Gender::Unknown, true),
+            entry("德林", "", Gender::Unknown, true),
+        ];
+        let update = glossary_update(&characters, &glossary, "en");
+        assert_eq!(
+            update.ready,
+            [
+                entry("林雷", "Lin Lei", Gender::Male, false),
+                entry("迪莉娅", "Delia", Gender::Female, false),
+                entry("沃顿", "Wharton", Gender::Male, false),
+            ]
+        );
+        assert!(update.to_translate.is_empty());
+
+        // Into Arabic the names need its script, so the model is asked.
+        let update = glossary_update(&characters, &[], "ar");
+        assert!(update.ready.is_empty());
+        let terms: Vec<_> = update
+            .to_translate
+            .iter()
+            .map(|n| n.term.as_str())
+            .collect();
+        assert_eq!(terms, ["林雷", "迪莉娅", "希尔曼", "德林", "沃顿"]);
+        assert_eq!(update.to_translate[0].name, "Lin Lei");
+    }
+
+    #[test]
+    fn latin_names_are_kept_as_they_are_in_latin_targets() {
+        // An English novel into French: "Felt" stays a name, not "Senti".
+        let update = glossary_update(&[character("Felt", "", Gender::Female)], &[], "fr");
+        assert_eq!(update.ready, [entry("Felt", "Felt", Gender::Female, false)]);
+        // Into Japanese, Chinese names are already written right.
+        let update = glossary_update(&[character("Lin Lei", "林雷", Gender::Male)], &[], "ja");
+        assert_eq!(update.ready, [entry("林雷", "林雷", Gender::Male, false)]);
+    }
+
+    #[test]
+    fn name_replies_keep_only_what_was_asked_in_the_right_script() {
+        let names = glossary_update(
+            &[
+                character("Lin Lei", "林雷", Gender::Male),
+                character("Delia", "迪莉娅", Gender::Female),
+                character("Hillman", "希尔曼", Gender::Male),
+            ],
+            &[],
+            "ar",
+        )
+        .to_translate;
+        let prompt = name_translation_prompt(&names, "ar");
+        assert!(prompt.user.contains("- 林雷 (Lin Lei, he): Lin Lei note"));
+        let reply = "Here are the names:\n- 林雷 = لين لي\n**迪莉娅** = Delia\n希尔曼 = 希尔曼\n沃顿 = وارتون";
+        let entries = parse_name_translations(reply, &names, "ar");
+        // Delia came back in Latin letters, Hillman untranslated, Wharton wasn't asked.
+        assert_eq!(entries, [entry("林雷", "لين لي", Gender::Male, false)]);
     }
 
     #[test]

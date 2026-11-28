@@ -50,7 +50,7 @@ pub enum Gender {
 
 impl Gender {
     /// Reads the words models use for it: "he", "female", "M". `None` when it isn't one.
-    fn parse(word: &str) -> Option<Self> {
+    pub fn parse(word: &str) -> Option<Self> {
         Some(match word.trim().to_lowercase().as_str() {
             "he" | "him" | "male" | "m" | "man" | "boy" => Gender::Male,
             "she" | "her" | "female" | "f" | "woman" | "girl" => Gender::Female,
@@ -59,8 +59,17 @@ impl Gender {
         })
     }
 
+    /// The word stored for it, which `parse` reads back.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Gender::Unknown => "unknown",
+            Gender::Male => "male",
+            Gender::Female => "female",
+        }
+    }
+
     /// Combines two readings of one person: a known gender beats an unknown one.
-    fn or(self, other: Gender) -> Gender {
+    pub fn or(self, other: Gender) -> Gender {
         if self == Gender::Unknown {
             other
         } else {
@@ -703,6 +712,17 @@ pub struct MergedCharacter {
     pub original: String,
     /// The first gender the notes give.
     pub gender: Gender,
+}
+
+impl MergedCharacter {
+    /// How the chapter text spells this name.
+    pub fn spelling_in_text(&self) -> &str {
+        if self.original.is_empty() {
+            &self.name
+        } else {
+            &self.original
+        }
+    }
 }
 
 /// Groups per-chapter character notes by person, most frequently mentioned first. Name variants

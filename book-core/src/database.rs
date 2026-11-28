@@ -249,7 +249,13 @@ impl Database {
                 source_id TEXT NOT NULL, book_id TEXT NOT NULL, chapter_id TEXT NOT NULL,
                 language TEXT NOT NULL, engine_id TEXT NOT NULL, blocks TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
-                PRIMARY KEY (source_id, book_id, chapter_id, language));",
+                PRIMARY KEY (source_id, book_id, chapter_id, language));
+             CREATE TABLE IF NOT EXISTS translation_glossary (
+                source_id TEXT NOT NULL, book_id TEXT NOT NULL, language TEXT NOT NULL,
+                term TEXT NOT NULL, translation TEXT NOT NULL,
+                gender TEXT NOT NULL DEFAULT 'unknown', edited INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (source_id, book_id, language, term));",
             )
             .await?;
         // Notes from before versioning stay readable and simply count as version 0.
@@ -1552,6 +1558,89 @@ impl Database {
     }
 
     // ------------------------------------------------------------------
+    // Translation glossary
+    // ------------------------------------------------------------------
+    /// A book's glossary for one target language, removed terms included. In a series, terms
+    /// from earlier volumes come first and carry over, unless this volume changed or removed
+    /// them; later volumes never count.
+    pub async fn get_glossary(
+        &self,
+        source_id: &str,
+        book_id: &str,
+        language: &str,
+    ) -> Result<Vec<crate::translate::GlossaryEntry>, libsql::Error> {
+        let mut books: Vec<String> = self
+            .earlier_volumes(source_id, book_id)
+            .await?
+            .into_iter()
+            .map(|(volume, _)| volume)
+            .collect();
+        books.push(book_id.to_string());
+        let mut entries: Vec<crate::translate::GlossaryEntry> = Vec::new();
+        for book in books {
+            let mut rows = self
+                .conn
+                .query(
+                    "SELECT term, translation, gender, edited FROM translation_glossary
+                     WHERE source_id = ?1 AND book_id = ?2 AND language = ?3
+                     ORDER BY rowid",
+                    params![source_id.to_string(), book, language.to_string()],
+                )
+                .await?;
+            while let Some(row) = rows.next().await? {
+                let gender: String = row.get(2)?;
+                let entry = crate::translate::GlossaryEntry {
+                    term: row.get(0)?,
+                    translation: row.get(1)?,
+                    gender: crate::ai::prompts::Gender::parse(&gender).unwrap_or_default(),
+                    edited: row.get::<i64>(3)? != 0,
+                };
+                match entries.iter_mut().find(|e| e.term == entry.term) {
+                    Some(earlier) => *earlier = entry,
+                    None => entries.push(entry),
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Saves glossary entries for one book and language. An entry filled in from the notes never
+    /// replaces one the reader edited.
+    pub async fn save_glossary_entries(
+        &self,
+        source_id: &str,
+        book_id: &str,
+        language: &str,
+        entries: &[crate::translate::GlossaryEntry],
+    ) -> Result<(), libsql::Error> {
+        let now = Utc::now().timestamp();
+        for entry in entries {
+            self.conn
+                .execute(
+                    "INSERT INTO translation_glossary
+                     (source_id, book_id, language, term, translation, gender, edited, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(source_id, book_id, language, term) DO UPDATE SET
+                       translation = excluded.translation, gender = excluded.gender,
+                       edited = excluded.edited, updated_at = excluded.updated_at
+                     WHERE translation_glossary.edited = 0 OR excluded.edited = 1",
+                    params![
+                        source_id.to_string(),
+                        book_id.to_string(),
+                        language.to_string(),
+                        entry.term.clone(),
+                        entry.translation.clone(),
+                        entry.gender.as_str(),
+                        entry.edited as i64,
+                        now
+                    ],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
     // App settings
     // ------------------------------------------------------------------
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>, libsql::Error> {
@@ -1566,6 +1655,16 @@ impl Database {
             Some(row) => Ok(Some(row.get(0)?)),
             None => Ok(None),
         }
+    }
+
+    pub async fn delete_setting(&self, key: &str) -> Result<(), libsql::Error> {
+        self.conn
+            .execute(
+                "DELETE FROM app_settings WHERE key = ?1",
+                params![key.to_string()],
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn set_setting(&self, key: &str, value: &str) -> Result<(), libsql::Error> {
@@ -2281,6 +2380,68 @@ mod tests {
             .unwrap();
         assert!(ignored("vol-1").await.is_empty());
         assert_eq!(ignored("vol-2").await, ["Look"]);
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn test_glossary_carries_over_and_keeps_the_readers_edits() {
+        use crate::ai::prompts::Gender;
+        use crate::translate::GlossaryEntry;
+        let path = "glossary-test.db";
+        let database = series_with_repeating_numbers(path).await;
+        let entry = |term: &str, translation: &str, edited: bool| GlossaryEntry {
+            term: term.to_string(),
+            translation: translation.to_string(),
+            gender: Gender::Male,
+            edited,
+        };
+        database
+            .save_glossary_entries(
+                "local",
+                "vol-1",
+                "ar",
+                &[entry("林雷", "لين لي", false), entry("德林", "دي لين", false)],
+            )
+            .await
+            .unwrap();
+        // The reader renames one in volume 2; filling from the notes later can't undo that.
+        database
+            .save_glossary_entries("local", "vol-2", "ar", &[entry("德林", "دورينغ", true)])
+            .await
+            .unwrap();
+        database
+            .save_glossary_entries("local", "vol-2", "ar", &[entry("德林", "دي لين", false)])
+            .await
+            .unwrap();
+
+        let glossary = async |book: &str, language: &str| {
+            database
+                .get_glossary("local", book, language)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.term, e.translation, e.edited))
+                .collect::<Vec<_>>()
+        };
+        let pair = |term: &str, translation: &str, edited: bool| {
+            (term.to_string(), translation.to_string(), edited)
+        };
+        assert_eq!(
+            glossary("vol-2", "ar").await,
+            [pair("林雷", "لين لي", false), pair("德林", "دورينغ", true)]
+        );
+        // Later volumes never reach back.
+        assert_eq!(
+            glossary("vol-1", "ar").await,
+            [pair("林雷", "لين لي", false), pair("德林", "دي لين", false)]
+        );
+        assert!(glossary("vol-2", "fr").await.is_empty());
+        assert_eq!(
+            database.get_glossary("local", "vol-1", "ar").await.unwrap()[0].gender,
+            Gender::Male
+        );
 
         drop(database);
         let _ = std::fs::remove_file(path);

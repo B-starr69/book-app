@@ -1079,16 +1079,14 @@ impl MyApp {
     }
 
     /// Names of the characters noted so far, for seeding a translation glossary.
-    pub(super) fn known_character_names(&self) -> Vec<String> {
+    /// Everyone noted up to the reader's position, earlier volumes included.
+    pub(super) fn known_characters(&self) -> Vec<prompts::MergedCharacter> {
         let is_current =
             self.ai.notes_book.is_some() && self.ai.notes_book == self.current_book_key();
         if !is_current {
             return Vec::new();
         }
         prompts::merge_characters(&self.known_entries())
-            .into_iter()
-            .map(|c| c.name)
-            .collect()
     }
 
     /// `read_entries` plus the series' earlier volumes: everything known about the characters.

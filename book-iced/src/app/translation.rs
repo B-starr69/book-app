@@ -125,14 +125,27 @@ pub struct TranslationState {
     /// Language the open chapter is written in, when known.
     pub source_language: Option<String>,
     job: Option<Job>,
-    /// A translation is queued until the on-device model finishes loading.
-    waiting_for_engine: bool,
+    /// Work queued until the on-device model finishes loading.
+    waiting_for_engine: Option<AfterEngine>,
     pub error: Option<String>,
     /// Books translated as soon as a chapter opens, as `source\tbook`.
     pub auto_books: BTreeSet<String>,
-    glossary_book: Option<(String, String)>,
+    /// (source id, book id, target language) of the loaded glossary.
+    glossary_book: Option<(String, String, String)>,
+    /// The glossary as stored, removed terms included; the editor shows the rest.
+    glossary_stored: Vec<GlossaryEntry>,
     pub glossary: text_editor::Content,
     glossary_dirty: bool,
+    glossary_filling: bool,
+    /// What the last fill from the character notes did, or why it failed.
+    glossary_status: Option<String>,
+}
+
+/// What to do once the on-device model has loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterEngine {
+    Translate,
+    FillGlossary,
 }
 
 struct Job {
@@ -172,10 +185,12 @@ pub enum TranslationMessage {
     Progress(ChapterKey, Vec<(usize, String)>),
     Finished(ChapterKey, Result<(), String>),
     SetAuto(bool),
-    GlossaryLoaded((String, String), Option<String>),
+    GlossaryLoaded((String, String, String), Vec<GlossaryEntry>),
     EditGlossary(text_editor::Action),
     SaveGlossary,
-    AddCharacterNames,
+    GlossarySaved,
+    FillGlossary,
+    GlossaryFilled((String, String, String), Result<usize, String>),
     SetTranslator(Translator),
     DownloadNllb(&'static NllbModel),
     NllbProgress(u64, u64),
@@ -287,7 +302,7 @@ impl MyApp {
             job.cancel.store(true, Ordering::Relaxed);
         }
         self.translation.show_panel = false;
-        self.translation.waiting_for_engine = false;
+        self.translation.waiting_for_engine = None;
     }
 
     fn chapter_source_language(&self) -> Option<String> {
@@ -333,8 +348,12 @@ impl MyApp {
         let Some(book) = self.viewed_book.as_ref() else {
             return Task::none();
         };
-        let book_key = (book.source_id().to_string(), book.id().to_string());
-        if self.translation.glossary_book.as_ref() == Some(&book_key) {
+        let key = (
+            book.source_id().to_string(),
+            book.id().to_string(),
+            self.translation.target.clone(),
+        );
+        if self.translation.glossary_book.as_ref() == Some(&key) {
             return Task::none();
         }
         let Some(db) = self.database.clone() else {
@@ -342,14 +361,52 @@ impl MyApp {
         };
         Task::perform(
             async move {
-                let key = format!(
-                    "{GLOSSARY_PREFIX}{}",
-                    book_setting_key(&book_key.0, &book_key.1)
-                );
-                let glossary = db.get_setting(&key).await.ok().flatten();
-                TranslationMessage::GlossaryLoaded(book_key, glossary)
+                let entries = load_glossary_entries(&db, &key).await;
+                TranslationMessage::GlossaryLoaded(key, entries)
             },
             Message::Translation,
+        )
+    }
+
+    /// Adds the characters noted so far to the glossary: names written in the target's letters
+    /// right away, the rest through the reading assistant.
+    fn fill_glossary(&mut self) -> Task<Message> {
+        let (Some(key), Some(db)) = (
+            self.translation.glossary_book.clone(),
+            self.database.clone(),
+        ) else {
+            return Task::none();
+        };
+        if self.translation.glossary_filling {
+            return Task::none();
+        }
+        let update = translate::glossary_update(
+            &self.known_characters(),
+            &self.translation.glossary_stored,
+            &key.2,
+        );
+        if update.ready.is_empty() && update.to_translate.is_empty() {
+            self.translation.glossary_status =
+                Some("Every character noted so far is in the glossary.".into());
+            return Task::none();
+        }
+        let engine = if update.to_translate.is_empty() {
+            None
+        } else {
+            match self.translation_engine(AfterEngine::FillGlossary) {
+                Ok(engine) => Some(engine),
+                Err(task) => return task,
+            }
+        };
+        self.translation.glossary_filling = true;
+        self.translation.glossary_status = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done_key = key.clone();
+        Task::perform(
+            fill_glossary(db, engine, key, update, cancel),
+            move |result| {
+                Message::Translation(TranslationMessage::GlossaryFilled(done_key.clone(), result))
+            },
         )
     }
 
@@ -363,20 +420,24 @@ impl MyApp {
         &mut self,
         error: Option<String>,
     ) -> Task<Message> {
-        if !std::mem::take(&mut self.translation.waiting_for_engine) {
+        let Some(after) = self.translation.waiting_for_engine.take() else {
             return Task::none();
-        }
+        };
         match error {
             Some(e) => {
                 self.translation.error = Some(e);
                 Task::none()
             }
-            None => Task::done(Message::Translation(TranslationMessage::Translate)),
+            None => Task::done(Message::Translation(match after {
+                AfterEngine::Translate => TranslationMessage::Translate,
+                AfterEngine::FillGlossary => TranslationMessage::FillGlossary,
+            })),
         }
     }
 
-    /// The reading assistant's engine, loading the on-device model if needed.
-    fn translation_engine(&mut self) -> Result<Engine, Task<Message>> {
+    /// The reading assistant's engine, loading the on-device model if needed and doing `after`
+    /// once it has.
+    fn translation_engine(&mut self, after: AfterEngine) -> Result<Engine, Task<Message>> {
         if self.ai.backend == AiBackend::Cloud {
             if let Some(missing) = self.ai.cloud.missing() {
                 self.translation.error = Some(format!("Cloud translation: {missing}"));
@@ -395,7 +456,7 @@ impl MyApp {
             );
             return Err(Task::none());
         }
-        self.translation.waiting_for_engine = true;
+        self.translation.waiting_for_engine = Some(after);
         Err(self.load_engine())
     }
 
@@ -403,7 +464,7 @@ impl MyApp {
     fn translation_backend(&mut self) -> Result<(Backend, String), Task<Message>> {
         match self.translation.translator {
             Translator::Assistant => {
-                let engine = self.translation_engine()?;
+                let engine = self.translation_engine(AfterEngine::Translate)?;
                 let size = match self.ai.backend {
                     AiBackend::Local => BatchSize::Local,
                     AiBackend::Cloud => BatchSize::Cloud,
@@ -553,7 +614,7 @@ impl MyApp {
                 if let Some(job) = self.translation.job.take() {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
-                self.translation.waiting_for_engine = false;
+                self.translation.waiting_for_engine = None;
                 Task::none()
             }
             TranslationMessage::Retranslate => {
@@ -627,16 +688,25 @@ impl MyApp {
                     save
                 }
             }
-            TranslationMessage::GlossaryLoaded(book, glossary) => {
-                let current = self
-                    .viewed_book
-                    .as_ref()
-                    .map(|b| (b.source_id().to_string(), b.id().to_string()));
-                if current.as_ref() == Some(&book) {
-                    self.translation.glossary =
-                        text_editor::Content::with_text(glossary.as_deref().unwrap_or_default());
-                    self.translation.glossary_book = Some(book);
-                    self.translation.glossary_dirty = false;
+            TranslationMessage::GlossaryLoaded(key, entries) => {
+                let current = self.viewed_book.as_ref().map(|b| {
+                    (
+                        b.source_id().to_string(),
+                        b.id().to_string(),
+                        self.translation.target.clone(),
+                    )
+                });
+                if current.as_ref() == Some(&key) {
+                    // Unsaved edits stay; saving compares them with what's stored now.
+                    if !self.translation.glossary_dirty
+                        || self.translation.glossary_book.as_ref() != Some(&key)
+                    {
+                        self.translation.glossary =
+                            text_editor::Content::with_text(&translate::format_glossary(&entries));
+                        self.translation.glossary_dirty = false;
+                    }
+                    self.translation.glossary_stored = entries;
+                    self.translation.glossary_book = Some(key);
                 }
                 Task::none()
             }
@@ -648,36 +718,43 @@ impl MyApp {
                 Task::none()
             }
             TranslationMessage::SaveGlossary => {
-                let Some((source, book)) = self.translation.glossary_book.clone() else {
+                let (Some(key), Some(db)) = (
+                    self.translation.glossary_book.clone(),
+                    self.database.clone(),
+                ) else {
                     return Task::none();
                 };
                 self.translation.glossary_dirty = false;
-                let Some(db) = self.database.clone() else {
-                    return Task::none();
-                };
-                let text = translate::format_glossary(&self.glossary_entries());
-                self.translation.glossary = text_editor::Content::with_text(&text);
+                let edits = translate::glossary_edits(
+                    &self.translation.glossary_stored,
+                    &self.translation.glossary.text(),
+                );
                 Task::perform(
                     async move {
-                        let key = format!("{GLOSSARY_PREFIX}{}", book_setting_key(&source, &book));
-                        let _ = db.set_setting(&key, &text).await;
+                        let _ = db
+                            .save_glossary_entries(&key.0, &key.1, &key.2, &edits)
+                            .await;
                     },
-                    |_| Message::DatabaseUpdated,
+                    |_| Message::Translation(TranslationMessage::GlossarySaved),
                 )
             }
-            TranslationMessage::AddCharacterNames => {
-                let mut entries = self.glossary_entries();
-                for name in self.known_character_names() {
-                    if !entries.iter().any(|e| e.term == name) {
-                        entries.push(GlossaryEntry {
-                            translation: name.clone(),
-                            term: name,
-                        });
-                    }
+            TranslationMessage::GlossarySaved => {
+                self.translation.glossary_book = None;
+                self.load_glossary()
+            }
+            TranslationMessage::FillGlossary => self.fill_glossary(),
+            TranslationMessage::GlossaryFilled(key, result) => {
+                self.translation.glossary_filling = false;
+                self.translation.glossary_status = Some(match result {
+                    Ok(0) => "No names could be added this time.".to_string(),
+                    Ok(1) => "Added or updated 1 name.".to_string(),
+                    Ok(n) => format!("Added or updated {n} names."),
+                    Err(e) => e,
+                });
+                if self.translation.glossary_book.as_ref() == Some(&key) {
+                    self.translation.glossary_book = None;
+                    return self.load_glossary();
                 }
-                self.translation.glossary =
-                    text_editor::Content::with_text(&translate::format_glossary(&entries));
-                self.translation.glossary_dirty = true;
                 Task::none()
             }
             TranslationMessage::SetTranslator(translator) => {
@@ -904,7 +981,7 @@ impl MyApp {
         .spacing(4);
 
         let (done, total) = self.translation_progress();
-        let status: Element<'_, Message> = if state.waiting_for_engine {
+        let status: Element<'_, Message> = if state.waiting_for_engine.is_some() {
             text("Loading the on-device model…")
                 .size(12)
                 .color(theme::TEXT_SLATE_400)
@@ -973,11 +1050,17 @@ impl MyApp {
             .on_action(|a| Message::Translation(TranslationMessage::EditGlossary(a)))
             .height(110)
             .size(12);
-        let mut glossary_actions = row![].spacing(6);
-        if !self.known_character_names().is_empty() {
+        let mut glossary_actions = row![].spacing(6).align_y(Alignment::Center);
+        if state.glossary_filling {
+            glossary_actions = glossary_actions.push(
+                text("Filling in names…")
+                    .size(12)
+                    .color(theme::TEXT_SLATE_400),
+            );
+        } else if !state.glossary_dirty && !self.known_characters().is_empty() {
             glossary_actions = glossary_actions.push(secondary_button(
-                "Add character names",
-                Message::Translation(TranslationMessage::AddCharacterNames),
+                "Fill from characters",
+                Message::Translation(TranslationMessage::FillGlossary),
             ));
         }
         if state.glossary_dirty {
@@ -1007,19 +1090,19 @@ impl MyApp {
         }
         body = body.push(auto);
         if state.translator == Translator::Assistant {
-            body = body.push(
-                column![
-                    bold_text("Glossary").size(12).color(theme::TEXT_SLATE_300),
-                    text(
-                        "Names and terms to translate the same way in every chapter of this book."
-                    )
+            let mut glossary = column![
+                bold_text("Glossary").size(12).color(theme::TEXT_SLATE_300),
+                text("Names and terms to translate the same way in every chapter of this book.")
                     .size(11)
                     .color(theme::TEXT_SLATE_500),
-                    glossary_editor,
-                    glossary_actions,
-                ]
-                .spacing(4),
-            );
+                glossary_editor,
+                glossary_actions,
+            ]
+            .spacing(4);
+            if let Some(status) = &state.glossary_status {
+                glossary = glossary.push(text(status).size(11).color(theme::TEXT_SLATE_400));
+            }
+            body = body.push(glossary);
         }
         body = body.push(text(engine_note).size(11).color(theme::TEXT_SLATE_500));
 
@@ -1197,6 +1280,62 @@ fn primary_button_owned(label: String, on_press: Message) -> Element<'static, Me
             ..Default::default()
         })
         .into()
+}
+
+/// A book's glossary for one language. A glossary saved before glossaries had a language
+/// moves into this one, as the reader's own entries.
+async fn load_glossary_entries(
+    db: &book_core::Database,
+    (source, book, language): &(String, String, String),
+) -> Vec<GlossaryEntry> {
+    let old_key = format!("{GLOSSARY_PREFIX}{}", book_setting_key(source, book));
+    if let Some(text) = db.get_setting(&old_key).await.ok().flatten() {
+        let entries: Vec<GlossaryEntry> = translate::parse_glossary(&text)
+            .into_iter()
+            .map(|entry| GlossaryEntry {
+                edited: true,
+                ..entry
+            })
+            .collect();
+        if db
+            .save_glossary_entries(source, book, language, &entries)
+            .await
+            .is_ok()
+        {
+            let _ = db.delete_setting(&old_key).await;
+        }
+    }
+    db.get_glossary(source, book, language)
+        .await
+        .unwrap_or_default()
+}
+
+/// Saves the names `update` has ready and asks `engine` for the rest, a batch at a time.
+/// Returns how many entries were saved.
+async fn fill_glossary(
+    db: Arc<book_core::Database>,
+    engine: Option<Engine>,
+    (source, book, language): (String, String, String),
+    update: translate::GlossaryUpdate,
+    cancel: Arc<AtomicBool>,
+) -> Result<usize, String> {
+    let mut saved = update.ready.len();
+    db.save_glossary_entries(&source, &book, &language, &update.ready)
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(engine) = engine else {
+        return Ok(saved);
+    };
+    for names in update.to_translate.chunks(translate::NAMES_PER_PROMPT) {
+        let prompt = translate::name_translation_prompt(names, &language);
+        let reply = generate_text(engine.clone(), prompt, cancel.clone()).await?;
+        let entries = translate::parse_name_translations(&reply, names, &language);
+        db.save_glossary_entries(&source, &book, &language, &entries)
+            .await
+            .map_err(|e| e.to_string())?;
+        saved += entries.len();
+    }
+    Ok(saved)
 }
 
 /// What a translation job runs on.
@@ -1552,6 +1691,91 @@ mod tests {
         }
     }
 
+    async fn temp_db(path: &str) -> Arc<book_core::Database> {
+        let _ = std::fs::remove_file(path);
+        Arc::new(
+            book_core::Database::new(book_core::DatabaseMode::Local {
+                path: path.to_string(),
+            })
+            .await
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_glossary_from_before_languages_moves_into_the_current_one() {
+        let path = "glossary-migrate-test.db";
+        let db = temp_db(path).await;
+        let old_key = format!("{GLOSSARY_PREFIX}{}", book_setting_key("src", "book"));
+        db.set_setting(&old_key, "林雷 = Linley\n德林 = Doehring")
+            .await
+            .unwrap();
+        let key = ("src".to_string(), "book".to_string(), "en".to_string());
+        let entries = load_glossary_entries(&db, &key).await;
+        let terms: Vec<_> = entries
+            .iter()
+            .map(|e| (e.term.as_str(), e.edited))
+            .collect();
+        assert_eq!(terms, [("林雷", true), ("德林", true)]);
+        // Moved, not copied: another language starts empty.
+        assert_eq!(db.get_setting(&old_key).await.unwrap(), None);
+        let french = ("src".to_string(), "book".to_string(), "fr".to_string());
+        assert!(load_glossary_entries(&db, &french).await.is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn names_already_in_the_targets_letters_fill_without_the_assistant() {
+        use book_core::ai::prompts::{Gender, MergedCharacter};
+        let path = "glossary-fill-test.db";
+        let db = temp_db(path).await;
+        let characters = [MergedCharacter {
+            name: "Lin Lei".into(),
+            notes: vec!["a boy".into()],
+            chapters: Vec::new(),
+            original: "林雷".into(),
+            gender: Gender::Male,
+        }];
+        let key = ("src".to_string(), "book".to_string(), "en".to_string());
+        let update = translate::glossary_update(&characters, &[], "en");
+        let saved = fill_glossary(
+            db.clone(),
+            None,
+            key.clone(),
+            update,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved, 1);
+        let entries = load_glossary_entries(&db, &key).await;
+        assert_eq!(translate::format_glossary(&entries), "林雷 = Lin Lei (he)");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn saving_the_glossary_editor_keeps_unsaved_text_until_saved() {
+        let mut app = reading_app();
+        let key = (
+            "local".to_string(),
+            "book".to_string(),
+            app.translation.target.clone(),
+        );
+        let stored = translate::parse_glossary("林雷 = Linley");
+        let _ = app.update_translation(TranslationMessage::GlossaryLoaded(
+            key.clone(),
+            stored.clone(),
+        ));
+        assert_eq!(app.translation.glossary.text().trim(), "林雷 = Linley");
+        app.translation.glossary = text_editor::Content::with_text("林雷 = Lin Lei");
+        app.translation.glossary_dirty = true;
+        // A fill finishing in the background doesn't wipe what's being typed.
+        let _ = app.update_translation(TranslationMessage::GlossaryLoaded(key, stored));
+        assert_eq!(app.translation.glossary.text().trim(), "林雷 = Lin Lei");
+    }
+
     #[test]
     fn glossary_seeds_and_saves_as_clean_lines() {
         let mut app = reading_app();
@@ -1560,7 +1784,8 @@ mod tests {
             app.glossary_entries(),
             [GlossaryEntry {
                 term: "林雷".into(),
-                translation: "Linley".into()
+                translation: "Linley".into(),
+                ..Default::default()
             }]
         );
     }
