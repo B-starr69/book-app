@@ -11,6 +11,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::ai::download_file;
 use crate::platform;
+use crate::translate::GlossaryEntry;
 
 /// Engine id stored with translations made by NLLB, as `nllb:<model id>`.
 pub const ENGINE_PREFIX: &str = "nllb:";
@@ -287,6 +288,82 @@ pub fn join_pieces(pieces: &[String], to: &str) -> String {
         .join(separator)
 }
 
+/// A paragraph with the glossary's names written in, as NLLB is given it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedParagraph {
+    pub text: String,
+    /// The names written in, in the target language, as many times as each occurs.
+    pub names: Vec<String>,
+}
+
+/// Writes each glossary term in `text` as its translation, longest terms first so a name inside
+/// a longer one isn't split. NLLB copies a name it's handed in the target language far more
+/// reliably than it renders one consistently from the source; numbered placeholders survive too,
+/// but the model then translates the sentence around them worse.
+pub fn write_in_names(text: &str, glossary: &[GlossaryEntry]) -> NamedParagraph {
+    let mut entries: Vec<&GlossaryEntry> = glossary
+        .iter()
+        .filter(|e| e.is_used() && !e.term.is_empty() && text.contains(e.term.as_str()))
+        .collect();
+    if entries.is_empty() {
+        return NamedParagraph {
+            text: text.to_string(),
+            names: Vec::new(),
+        };
+    }
+    entries.sort_by_key(|e| std::cmp::Reverse(e.term.chars().count()));
+    let alternatives: Vec<String> = entries.iter().map(|e| regex::escape(&e.term)).collect();
+    let Ok(pattern) = regex::Regex::new(&alternatives.join("|")) else {
+        return NamedParagraph {
+            text: text.to_string(),
+            names: Vec::new(),
+        };
+    };
+    let mut names = Vec::new();
+    let text = pattern
+        .replace_all(text, |caps: &regex::Captures| {
+            let entry = entries.iter().find(|e| e.term == caps[0]).unwrap();
+            names.push(entry.translation.clone());
+            entry.translation.clone()
+        })
+        .into_owned();
+    NamedParagraph { text, names }
+}
+
+/// The names written into a paragraph that its translation lost or changed, for the cleanup
+/// pass to restore. A name counts as kept with its last letter changed too, since languages like
+/// Russian inflect names ("Дерин" → "Дерине").
+pub fn missing_names(translation: &str, names: &[String]) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    let mut counted: Vec<&String> = Vec::new();
+    for name in names {
+        if counted.contains(&name) {
+            continue;
+        }
+        counted.push(name);
+        let wanted = names.iter().filter(|n| *n == name).count();
+        let chars: Vec<char> = name.chars().collect();
+        let stem: String = if chars.len() >= 4 {
+            chars[..chars.len() - 1].iter().collect()
+        } else {
+            name.clone()
+        };
+        let found = translation.matches(stem.as_str()).count();
+        if found < wanted && !missing.contains(name) {
+            missing.push(name.clone());
+        }
+    }
+    missing
+}
+
+/// One paragraph from NLLB.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NllbParagraph {
+    pub text: String,
+    /// Glossary names the translation doesn't have as given; see `missing_names`.
+    pub missing_names: Vec<String>,
+}
+
 /// Resolves the language pair to NLLB codes, or explains which side is missing.
 pub fn language_pair(from: &str, to: &str) -> Result<(&'static str, &'static str)> {
     let Some(source) = language_code(from) else {
@@ -340,20 +417,25 @@ mod engine {
             }
         }
 
-        /// Translates whole paragraphs, splitting long ones into sentences.
-        /// Blocking: run it off the async runtime.
+        /// Translates whole paragraphs, splitting long ones into sentences, with the glossary's
+        /// names written in first (see `write_in_names`). Blocking: run it off the async runtime.
         pub fn translate(
             &self,
             model: &'static NllbModel,
             paragraphs: &[String],
+            glossary: &[GlossaryEntry],
             from: &str,
             to: &str,
             cancel: &AtomicBool,
-        ) -> Result<Vec<String>> {
+        ) -> Result<Vec<NllbParagraph>> {
             let (source, target) = language_pair(from, to)?;
-            let pieces: Vec<Vec<String>> = paragraphs
+            let named: Vec<NamedParagraph> = paragraphs
                 .iter()
-                .map(|p| split_paragraph(p, MAX_PIECE_CHARS))
+                .map(|p| write_in_names(p, glossary))
+                .collect();
+            let pieces: Vec<Vec<String>> = named
+                .iter()
+                .map(|p| split_paragraph(&p.text, MAX_PIECE_CHARS))
                 .collect();
             let flat: Vec<&String> = pieces.iter().flatten().collect();
 
@@ -392,9 +474,14 @@ mod engine {
             let mut translated = translated.into_iter();
             Ok(pieces
                 .iter()
-                .map(|p| {
+                .zip(&named)
+                .map(|(p, named)| {
                     let done: Vec<String> = translated.by_ref().take(p.len()).collect();
-                    join_pieces(&done, to)
+                    let text = join_pieces(&done, to);
+                    NllbParagraph {
+                        missing_names: missing_names(&text, &named.names),
+                        text,
+                    }
                 })
                 .collect())
         }
@@ -438,15 +525,41 @@ mod engine {
                 "他抬头看向天空。老人笑了笑，把剑递给了男孩。".to_string(),
             ];
             let out = engine
-                .translate(model, &input, "zh", "en", &cancel)
+                .translate(model, &input, &[], "zh", "en", &cancel)
                 .unwrap();
             eprintln!("{out:?}");
             assert_eq!(out.len(), 2);
-            assert!(out[0].to_lowercase().contains("letter"), "{out:?}");
+            assert!(out[0].text.to_lowercase().contains("letter"), "{out:?}");
             let fr = engine
-                .translate(model, &input[..1], "zh", "fr", &cancel)
+                .translate(model, &input[..1], &[], "zh", "fr", &cancel)
                 .unwrap();
-            assert!(fr[0].to_lowercase().contains("lettre"), "{fr:?}");
+            assert!(fr[0].text.to_lowercase().contains("lettre"), "{fr:?}");
+        }
+
+        /// Needs the 600M model in the app data dir; run with `--ignored`. Without the
+        /// glossary the same name comes out as "Linley", "Lin Lightning" and "Linney".
+        #[test]
+        #[ignore]
+        fn live_nllb_keeps_glossary_names() {
+            let model = super::super::model("nllb-600m").unwrap();
+            let engine = NllbEngine::new();
+            let cancel = AtomicBool::new(false);
+            let input = [
+                "林雷走进房间，德林看着他说：“你来了。”",
+                "林雷点点头，把剑递给了德林。",
+                "德林笑了，他告诉林雷明天再来。",
+            ]
+            .map(String::from);
+            let glossary = crate::translate::parse_glossary("林雷 = Linley\n德林 = Doehring");
+            for to in ["en", "fr"] {
+                let out = engine
+                    .translate(model, &input, &glossary, "zh", to, &cancel)
+                    .unwrap();
+                eprintln!("{to}: {out:?}");
+                for paragraph in &out {
+                    assert!(paragraph.missing_names.is_empty(), "{to}: {out:?}");
+                }
+            }
         }
     }
 }
@@ -463,6 +576,50 @@ pub fn strip_language_token(text: &str, target: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn glossary(text: &str) -> Vec<GlossaryEntry> {
+        crate::translate::parse_glossary(text)
+    }
+
+    #[test]
+    fn names_are_written_in_longest_first() {
+        let named = write_in_names(
+            "林雷对林说，德林爷爷来了。林雷笑了。",
+            &glossary("林 = Lin\n林雷 = Linley\n德林 = Doehring\n霍格 = Hogg"),
+        );
+        assert_eq!(named.text, "Linley对Lin说，Doehring爷爷来了。Linley笑了。");
+        assert_eq!(named.names, ["Linley", "Lin", "Doehring", "Linley"]);
+    }
+
+    #[test]
+    fn removed_terms_and_paragraphs_without_names_pass_through() {
+        let mut entries = glossary("德林 = Doehring");
+        entries[0].translation.clear();
+        let named = write_in_names("德林来了。", &entries);
+        assert_eq!(named.text, "德林来了。");
+        assert!(named.names.is_empty());
+        assert_eq!(
+            write_in_names("她来了。", &glossary("林雷 = Linley")).text,
+            "她来了。"
+        );
+    }
+
+    #[test]
+    fn lost_or_changed_names_are_reported_once() {
+        let names = ["Linley", "Doehring", "Linley"].map(String::from);
+        assert!(missing_names("Linley saw Doehring. Linley left.", &names).is_empty());
+        // One Linley became "Linney"; Doehring is gone.
+        assert_eq!(
+            missing_names("Linley saw him. Linney left.", &names),
+            ["Linley", "Doehring"]
+        );
+        // Inflected endings still count.
+        let russian = ["Дерин"].map(String::from);
+        assert!(missing_names("Он передал меч Дерине.", &russian).is_empty());
+        // Arabic joins prepositions onto the name.
+        let arabic = ["لينلي"].map(String::from);
+        assert!(missing_names("وقال للينلي", &arabic).is_empty());
+    }
 
     #[test]
     fn every_app_language_has_an_nllb_code() {

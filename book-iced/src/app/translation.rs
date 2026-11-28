@@ -490,6 +490,7 @@ impl MyApp {
                     let backend = Backend::Nllb {
                         engine: self.translation.nllb.clone(),
                         model,
+                        glossary: self.glossary_entries(),
                     };
                     Ok((backend, model.engine_id()))
                 }
@@ -1026,7 +1027,7 @@ impl MyApp {
         let same_language = state.source_language.as_deref() == Some(state.target.as_str());
         let engine_note = match (state.translator, self.ai.backend) {
             (Translator::Nllb(model), _) => format!(
-                "Translates offline with {}. The glossary only guides the reading assistant.",
+                "Translates offline with {}, keeping the glossary's names.",
                 model.name
             ),
             (Translator::Assistant, AiBackend::Local) => format!(
@@ -1089,21 +1090,19 @@ impl MyApp {
             body = body.push(text(e).size(12).color(theme::ERROR_RED));
         }
         body = body.push(auto);
-        if state.translator == Translator::Assistant {
-            let mut glossary = column![
-                bold_text("Glossary").size(12).color(theme::TEXT_SLATE_300),
-                text("Names and terms to translate the same way in every chapter of this book.")
-                    .size(11)
-                    .color(theme::TEXT_SLATE_500),
-                glossary_editor,
-                glossary_actions,
-            ]
-            .spacing(4);
-            if let Some(status) = &state.glossary_status {
-                glossary = glossary.push(text(status).size(11).color(theme::TEXT_SLATE_400));
-            }
-            body = body.push(glossary);
+        let mut glossary = column![
+            bold_text("Glossary").size(12).color(theme::TEXT_SLATE_300),
+            text("Names and terms to translate the same way in every chapter of this book.")
+                .size(11)
+                .color(theme::TEXT_SLATE_500),
+            glossary_editor,
+            glossary_actions,
+        ]
+        .spacing(4);
+        if let Some(status) = &state.glossary_status {
+            glossary = glossary.push(text(status).size(11).color(theme::TEXT_SLATE_400));
         }
+        body = body.push(glossary);
         body = body.push(text(engine_note).size(11).color(theme::TEXT_SLATE_500));
 
         let card = container(body)
@@ -1349,6 +1348,7 @@ enum Backend {
     Nllb {
         engine: Arc<nllb::NllbEngine>,
         model: &'static NllbModel,
+        glossary: Vec<GlossaryEntry>,
     },
 }
 
@@ -1378,7 +1378,7 @@ impl TranslationJob {
                 self.run_llm(size, tx).await
             }
             #[cfg(feature = "local-mt")]
-            Backend::Nllb { engine, model } => {
+            Backend::Nllb { engine, model, .. } => {
                 let (engine, model) = (engine.clone(), *model);
                 self.run_nllb(engine, model, tx).await
             }
@@ -1426,18 +1426,23 @@ impl TranslationJob {
                 .clone()
                 .or_else(|| detect_language(&texts.join(" ")).map(str::to_string))
                 .unwrap_or_else(|| "en".to_string());
+            let glossary = match &self.backend {
+                Backend::Nllb { glossary, .. } => glossary.clone(),
+                _ => Vec::new(),
+            };
             let (engine, cancel, to) = (engine.clone(), self.cancel.clone(), to.clone());
             let translated = tokio::task::spawn_blocking(move || {
                 engine
-                    .translate(model, &texts, &from, &to, &cancel)
+                    .translate(model, &texts, &glossary, &from, &to, &cancel)
                     .map_err(|e| format!("{e:#}"))
             })
             .await
             .map_err(|e| e.to_string())??;
+            // Names NLLB changed anyway are for the cleanup pass, once there is one.
             let done = batch
                 .iter()
                 .map(|(index, _)| *index)
-                .zip(translated)
+                .zip(translated.into_iter().map(|p| p.text))
                 .filter(|(_, text)| !text.is_empty())
                 .collect();
             self.record(done, &tx).await?;
