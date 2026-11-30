@@ -520,36 +520,22 @@ fn gender_mark(gender: Gender) -> &'static str {
     }
 }
 
-/// The prompt that turns a batch of machine drafts into finished translation, using the story's
-/// context to fix names, genders, pronouns and mistranslations. Context is filled by priority
-/// under a budget: the batch's names first, then its characters, the paragraphs just before,
-/// and last the summary.
-pub fn cleanup_prompt(
-    batch: &[DraftParagraph],
-    from: Option<&str>,
-    to: &str,
+/// The story context sent ahead of a batch: summary, the batch's characters, its names and the
+/// paragraphs just before, filled by priority under a budget: the names first, then the
+/// characters, the paragraphs just before, and last the summary. `drafts` are any translations
+/// of the batch so far, for spotting the characters in them too.
+fn story_context(
+    sources: &[&str],
+    drafts: &[&str],
     context: &CleanupContext,
     size: BatchSize,
-) -> Prompt {
-    let target = language_name(to);
-    let source = from.map(language_name).unwrap_or("the original");
-    let system = format!(
-        "You are a literary translator and editor working into {target}. Each numbered \
-         paragraph comes with the {source} original and a rough machine draft in {target}. \
-         Rewrite every draft into natural, fluent {target} that says exactly what the original \
-         says. Drafts are often wrong: check every sentence against the original and fix \
-         mistranslated words, wrong pronouns and genders, wrong names, and dialogue or \
-         sentences the draft dropped or added. Keep what is already right. Never summarize, \
-         skip, explain or add notes.\n\
-         Reply with exactly the same numbers, one finished paragraph per number, in the form \
-         \"[1] translation\", and nothing else."
-    );
-
+) -> String {
     let in_batch = |needle: &str| {
         !needle.is_empty()
-            && batch
+            && sources
                 .iter()
-                .any(|p| p.source.contains(needle) || p.draft.contains(needle))
+                .chain(drafts)
+                .any(|text| text.contains(needle))
     };
     let mut budget = size.context_chars();
     let take = |text: String, budget: &mut usize| -> Option<String> {
@@ -562,7 +548,7 @@ pub fn cleanup_prompt(
 
     let mut names = Vec::new();
     for entry in context.glossary.iter().filter(|e| e.is_used()) {
-        if !batch.iter().any(|p| p.source.contains(&entry.term)) {
+        if !sources.iter().any(|text| text.contains(&entry.term)) {
             continue;
         }
         let line = format!(
@@ -630,6 +616,76 @@ pub fn cleanup_prompt(
         user.extend(previous);
         user.push('\n');
     }
+    user
+}
+
+/// The prompt that translates a batch directly, with the same story context the cleanup pass
+/// gets but no machine draft.
+pub fn context_translation_prompt(
+    batch: &[(usize, String)],
+    from: Option<&str>,
+    to: &str,
+    context: &CleanupContext,
+    size: BatchSize,
+) -> Prompt {
+    let target = language_name(to);
+    let source = from.map(language_name).unwrap_or("the original");
+    let system = format!(
+        "You are a literary translator into {target}. Translate fiction from {source} into \
+         natural, fluent {target} that keeps the original's tone, dialogue style and meaning. \
+         Use the story context you are given to get names, genders and pronouns right. \
+         Translate everything; never summarize, skip, explain or add notes. Your reply is \
+         written entirely in {target}.\n\
+         The input is numbered paragraphs like \"[1] text\". Reply with exactly the same \
+         numbers, one translated paragraph per number, in the form \"[1] translation\", and \
+         nothing else."
+    );
+    let sources: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
+    let mut user = story_context(&sources, &[], context, size);
+    user.push_str(&format!("Translate these paragraphs into {target}.\n"));
+    for (n, (_, text)) in batch.iter().enumerate() {
+        user.push_str(&format!("[{}] {}\n", n + 1, text.replace('\n', " ")));
+    }
+    user.push_str(&format!(
+        "\nNow write all {} paragraphs in {target}, numbered the same way.",
+        batch.len()
+    ));
+    let source_chars: usize = sources.iter().map(|t| t.chars().count()).sum();
+    Prompt {
+        system,
+        user,
+        max_tokens: (source_chars * 2 + 64 * batch.len()).clamp(256, 4096),
+    }
+}
+
+/// The prompt that turns a batch of machine drafts into finished translation, using the story's
+/// context to fix names, genders, pronouns and mistranslations. Context is filled by priority
+/// under a budget: the batch's names first, then its characters, the paragraphs just before,
+/// and last the summary.
+pub fn cleanup_prompt(
+    batch: &[DraftParagraph],
+    from: Option<&str>,
+    to: &str,
+    context: &CleanupContext,
+    size: BatchSize,
+) -> Prompt {
+    let target = language_name(to);
+    let source = from.map(language_name).unwrap_or("the original");
+    let system = format!(
+        "You are a literary translator and editor working into {target}. Each numbered \
+         paragraph comes with the {source} original and a rough machine draft in {target}. \
+         Rewrite every draft into natural, fluent {target} that says exactly what the original \
+         says. Drafts are often wrong: check every sentence against the original and fix \
+         mistranslated words, wrong pronouns and genders, wrong names, and dialogue or \
+         sentences the draft dropped or added. Keep what is already right. Never summarize, \
+         skip, explain or add notes.\n\
+         Reply with exactly the same numbers, one finished paragraph per number, in the form \
+         \"[1] translation\", and nothing else."
+    );
+
+    let sources: Vec<&str> = batch.iter().map(|p| p.source.as_str()).collect();
+    let drafts: Vec<&str> = batch.iter().map(|p| p.draft.as_str()).collect();
+    let mut user = story_context(&sources, &drafts, context, size);
     for (n, paragraph) in batch.iter().enumerate() {
         user.push_str(&format!(
             "[{}]\nOriginal: {}\nDraft: {}\n",
@@ -1286,5 +1342,30 @@ Magus = Mage (rank)",
             parse_name_translations(reply, names, "en")[0].translation,
             "Lin Lei"
         );
+    }
+
+    #[test]
+    fn direct_prompt_gets_the_same_context_as_the_cleanup() {
+        let glossary = parse_glossary("林雷 = Linley (he)");
+        let characters = [noted("Linley", "林雷", Gender::Male, "A young mage.")];
+        let previous = ["Il faisait nuit.".to_string()];
+        let context = CleanupContext {
+            summary: "Linley secretly trains with the spirit of an old ring.",
+            previous: &previous,
+            characters: &characters,
+            glossary: &glossary,
+        };
+        let batch = paras(&["林雷点了点头。"]);
+        let direct =
+            context_translation_prompt(&batch, Some("zh"), "fr", &context, BatchSize::Local);
+        let drafts = [draft(0, "林雷点了点头。", "Linley hocha la tête.")];
+        let cleanup = cleanup_prompt(&drafts, Some("zh"), "fr", &context, BatchSize::Local);
+        let context_of = |user: &str, end: &str| user[..user.find(end).unwrap()].to_string();
+        assert_eq!(
+            context_of(&direct.user, "Translate these"),
+            context_of(&cleanup.user, "[1]")
+        );
+        assert!(direct.user.contains("[1] 林雷点了点头。"));
+        assert!(!direct.user.contains("Draft:"));
     }
 }
