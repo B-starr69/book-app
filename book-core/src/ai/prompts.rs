@@ -702,7 +702,7 @@ fn fit_summaries(entries: &[ChapterNotesEntry], budget_chars: usize) -> String {
 }
 
 /// A character with every note about them across chapters, oldest first.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MergedCharacter {
     pub name: String,
     pub notes: Vec<String>,

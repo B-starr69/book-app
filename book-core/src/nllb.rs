@@ -561,6 +561,89 @@ mod engine {
                 }
             }
         }
+
+        /// The whole pipeline: an NLLB draft with names locked, finished by the local
+        /// assistant model. Needs both models in the app data dir; run with `--ignored`.
+        #[cfg(feature = "local-ai")]
+        #[test]
+        #[ignore]
+        fn live_draft_then_cleanup() {
+            use crate::ai::prompts::{Gender, MergedCharacter};
+            use crate::translate::{
+                cleanup_prompt, parse_cleanup, BatchSize, CleanupContext, DraftParagraph,
+            };
+
+            let model = super::super::model("nllb-600m").unwrap();
+            let engine = NllbEngine::new();
+            let cancel = AtomicBool::new(false);
+            let input = [
+                "林雷走进房间，德林看着他说：“你来了。”",
+                "林雷点点头，把剑递给了德林。",
+                "德林笑了，他告诉林雷明天再来。",
+            ]
+            .map(String::from);
+            let glossary =
+                crate::translate::parse_glossary("林雷 = Linley (he)\n德林 = Doehring (he)");
+            let characters = [
+                MergedCharacter {
+                    name: "Linley".into(),
+                    notes: vec!["A young mage training in secret.".into()],
+                    original: "林雷".into(),
+                    gender: Gender::Male,
+                    ..Default::default()
+                },
+                MergedCharacter {
+                    name: "Doehring".into(),
+                    notes: vec!["An old ring spirit who teaches Linley.".into()],
+                    original: "德林".into(),
+                    gender: Gender::Male,
+                    ..Default::default()
+                },
+            ];
+            let llm_path = crate::ai::models_dir().join("qwen2.5-3b-instruct-q4_k_m.gguf");
+            let llm = crate::ai::local::LocalLlm::load(&llm_path, true).unwrap();
+            for to in ["en", "fr"] {
+                let drafts = engine
+                    .translate(model, &input, &glossary, "zh", to, &cancel)
+                    .unwrap();
+                let batch: Vec<DraftParagraph> = input
+                    .iter()
+                    .zip(drafts)
+                    .enumerate()
+                    .map(|(index, (source, draft))| DraftParagraph {
+                        index,
+                        source: source.clone(),
+                        draft: draft.text,
+                        missing_names: draft.missing_names,
+                    })
+                    .collect();
+                let context = CleanupContext {
+                    summary:
+                        "Linley secretly trains with Doehring Cowart, the spirit of an old ring.",
+                    previous: &[],
+                    characters: &characters,
+                    glossary: &glossary,
+                };
+                let prompt = cleanup_prompt(&batch, Some("zh"), to, &context, BatchSize::Local);
+                let reply = llm
+                    .generate(
+                        &prompt.system,
+                        &prompt.user,
+                        prompt.max_tokens,
+                        &cancel,
+                        |_| {},
+                    )
+                    .unwrap();
+                let finished = parse_cleanup(&reply, &batch, to);
+                for (draft, done) in batch.iter().zip(&finished) {
+                    eprintln!(
+                        "{to} draft: {}\n{to} final: {} (cleaned: {})",
+                        draft.draft, done.text, done.cleaned
+                    );
+                }
+                assert!(finished.iter().all(|p| p.cleaned), "{reply}");
+            }
+        }
     }
 }
 

@@ -1,6 +1,7 @@
-//! Chapter translation with a language model: paragraphs go out in numbered
-//! batches and come back one per number, so each can be shown as soon as its
-//! batch is done and cached on its own.
+//! Chapter translation: a machine draft per paragraph, then a language model
+//! that finishes the drafts with the story's context. Paragraphs go out in
+//! numbered batches and come back one per number, so each can be shown as soon
+//! as its batch is done and cached on its own.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -423,6 +424,267 @@ pub fn parse_translation(reply: &str, batch: &[(usize, String)]) -> HashMap<usiz
         .collect()
 }
 
+/// One paragraph of a batch going to the cleanup pass: the original, the machine draft of it,
+/// and the glossary names the draft lost (from the draft step).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DraftParagraph {
+    pub index: usize,
+    pub source: String,
+    pub draft: String,
+    pub missing_names: Vec<String>,
+}
+
+/// What the cleanup pass knows about the story, beyond the batch itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CleanupContext<'a> {
+    /// The story so far, or the chapter summary; may be empty.
+    pub summary: &'a str,
+    /// The last finished paragraphs before the batch, oldest first, in the target language.
+    pub previous: &'a [String],
+    pub characters: &'a [MergedCharacter],
+    pub glossary: &'a [GlossaryEntry],
+}
+
+impl BatchSize {
+    /// Characters of context sent around a cleanup batch.
+    fn context_chars(self) -> usize {
+        match self {
+            BatchSize::Local => 1500,
+            BatchSize::Cloud => 6000,
+        }
+    }
+}
+
+/// Splits draft paragraphs into cleanup batches by the size of their original text.
+pub fn draft_batches(paragraphs: &[DraftParagraph], size: BatchSize) -> Vec<Vec<DraftParagraph>> {
+    let keyed: Vec<(usize, String)> = paragraphs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i, p.source.clone()))
+        .collect();
+    batches(&keyed, size)
+        .into_iter()
+        .map(|batch| {
+            batch
+                .into_iter()
+                .map(|(i, _)| paragraphs[i].clone())
+                .collect()
+        })
+        .collect()
+}
+
+/// How many earlier paragraphs the cleanup pass sees.
+const PREVIOUS_PARAGRAPHS: usize = 3;
+/// The longest note sent per character.
+const NOTE_CHARS: usize = 200;
+
+fn shorten(text: &str, limit: usize) -> String {
+    let text = text.trim().replace('\n', " ");
+    if text.chars().count() <= limit {
+        return text;
+    }
+    let cut: String = text.chars().take(limit).collect();
+    // Back up to a word break when there is one, for scripts that use spaces.
+    let cut = match cut.rfind(' ') {
+        Some(at) if at > limit / 2 => cut[..at].to_string(),
+        _ => cut,
+    };
+    format!("{}…", cut.trim_end())
+}
+
+fn gender_mark(gender: Gender) -> &'static str {
+    match gender {
+        Gender::Male => " (he)",
+        Gender::Female => " (she)",
+        Gender::Unknown => "",
+    }
+}
+
+/// The prompt that turns a batch of machine drafts into finished translation, using the story's
+/// context to fix names, genders, pronouns and mistranslations. Context is filled by priority
+/// under a budget: the batch's names first, then its characters, the paragraphs just before,
+/// and last the summary.
+pub fn cleanup_prompt(
+    batch: &[DraftParagraph],
+    from: Option<&str>,
+    to: &str,
+    context: &CleanupContext,
+    size: BatchSize,
+) -> Prompt {
+    let target = language_name(to);
+    let source = from.map(language_name).unwrap_or("the original");
+    let system = format!(
+        "You are a literary translator and editor working into {target}. Each numbered \
+         paragraph comes with the {source} original and a rough machine draft in {target}. \
+         Rewrite every draft into natural, fluent {target} that says exactly what the original \
+         says. Drafts are often wrong: check every sentence against the original and fix \
+         mistranslated words, wrong pronouns and genders, wrong names, and dialogue or \
+         sentences the draft dropped or added. Keep what is already right. Never summarize, \
+         skip, explain or add notes.\n\
+         Reply with exactly the same numbers, one finished paragraph per number, in the form \
+         \"[1] translation\", and nothing else."
+    );
+
+    let in_batch = |needle: &str| {
+        !needle.is_empty()
+            && batch
+                .iter()
+                .any(|p| p.source.contains(needle) || p.draft.contains(needle))
+    };
+    let mut budget = size.context_chars();
+    let take = |text: String, budget: &mut usize| -> Option<String> {
+        let len = text.chars().count();
+        (len <= *budget).then(|| {
+            *budget -= len;
+            text
+        })
+    };
+
+    let mut names = Vec::new();
+    for entry in context.glossary.iter().filter(|e| e.is_used()) {
+        if !batch.iter().any(|p| p.source.contains(&entry.term)) {
+            continue;
+        }
+        let line = format!(
+            "- {} → {}{}\n",
+            entry.term,
+            entry.translation,
+            gender_mark(entry.gender)
+        );
+        names.extend(take(line, &mut budget));
+    }
+
+    let mut characters = Vec::new();
+    for character in context.characters {
+        let spelled = character.spelling_in_text();
+        let translated = context
+            .glossary
+            .iter()
+            .find(|e| e.term == spelled && e.is_used())
+            .map(|e| e.translation.as_str());
+        let present = in_batch(spelled)
+            || in_batch(character.name.trim())
+            || translated.is_some_and(&in_batch);
+        if !present {
+            continue;
+        }
+        let note = character.notes.last().map(|n| shorten(n, NOTE_CHARS));
+        let line = format!(
+            "- {}{}{}\n",
+            translated.unwrap_or(character.name.trim()),
+            gender_mark(character.gender),
+            note.map(|n| format!(": {n}")).unwrap_or_default()
+        );
+        characters.extend(take(line, &mut budget));
+    }
+
+    let mut previous: Vec<String> = Vec::new();
+    for paragraph in context.previous.iter().rev().take(PREVIOUS_PARAGRAPHS) {
+        let line = format!("{}\n", shorten(paragraph, 600));
+        match take(line, &mut budget) {
+            Some(line) => previous.insert(0, line),
+            None => break,
+        }
+    }
+
+    let summary = (!context.summary.trim().is_empty())
+        .then(|| shorten(context.summary, budget.saturating_sub(1)))
+        .filter(|s| s.chars().count() > 40);
+
+    let mut user = String::new();
+    if let Some(summary) = summary {
+        user.push_str(&format!("The story so far:\n{summary}\n\n"));
+    }
+    if !characters.is_empty() {
+        user.push_str("Characters in these paragraphs:\n");
+        user.extend(characters);
+        user.push('\n');
+    }
+    if !names.is_empty() {
+        user.push_str("Always write these names exactly like this:\n");
+        user.extend(names);
+        user.push('\n');
+    }
+    if !previous.is_empty() {
+        user.push_str("The paragraphs just before, already translated (do not repeat them):\n");
+        user.extend(previous);
+        user.push('\n');
+    }
+    for (n, paragraph) in batch.iter().enumerate() {
+        user.push_str(&format!(
+            "[{}]\nOriginal: {}\nDraft: {}\n",
+            n + 1,
+            paragraph.source.replace('\n', " "),
+            paragraph.draft.replace('\n', " ")
+        ));
+        if !paragraph.missing_names.is_empty() {
+            user.push_str(&format!(
+                "(The draft lost {}; put it back.)\n",
+                paragraph.missing_names.join(", ")
+            ));
+        }
+    }
+    user.push_str(&format!(
+        "\nNow write all {} finished paragraphs in {target}, numbered the same way.",
+        batch.len()
+    ));
+
+    let source_chars: usize = batch.iter().map(|p| p.source.chars().count()).sum();
+    let draft_chars: usize = batch.iter().map(|p| p.draft.chars().count()).sum();
+    let max_tokens = ((source_chars * 2).max(draft_chars) + 64 * batch.len()).clamp(256, 4096);
+    Prompt {
+        system,
+        user,
+        max_tokens,
+    }
+}
+
+/// A paragraph after the cleanup pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedParagraph {
+    pub index: usize,
+    pub text: String,
+    /// False when the reply was missing or unusable and the draft was kept.
+    pub cleaned: bool,
+}
+
+static ECHOED_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:\*\*)?(?:draft|translation|finished|corrected|final)(?:\*\*)?\s*[:：]\s*")
+        .unwrap()
+});
+
+/// Maps a cleanup reply back to the batch. Every paragraph comes back: one the reply skipped,
+/// left in the original's script, or cut far shorter than its draft keeps the draft.
+pub fn parse_cleanup(reply: &str, batch: &[DraftParagraph], to: &str) -> Vec<FinishedParagraph> {
+    let keyed: Vec<(usize, String)> = batch
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i, p.source.clone()))
+        .collect();
+    let mut replies = parse_translation(reply, &keyed);
+    batch
+        .iter()
+        .enumerate()
+        .map(|(i, paragraph)| {
+            let cleaned = replies
+                .remove(&i)
+                .map(|text| ECHOED_LABEL.replace(&text, "").trim().to_string())
+                .filter(|text| {
+                    let len = text.chars().count();
+                    let draft = paragraph.draft.chars().count();
+                    !text.starts_with("Original")
+                        && len * 5 >= draft * 2
+                        && looks_translated(&paragraph.source, text, to)
+                });
+            FinishedParagraph {
+                index: paragraph.index,
+                cleaned: cleaned.is_some(),
+                text: cleaned.unwrap_or_else(|| paragraph.draft.clone()),
+            }
+        })
+        .collect()
+}
+
 /// Writing systems, enough to tell when a reply is still in the source script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Script {
@@ -774,5 +1036,133 @@ Magus = Mage (rank)",
             "ja"
         ));
         assert!(looks_translated("剑", "剣を上げた", "ja"));
+    }
+
+    fn draft(index: usize, source: &str, draft: &str) -> DraftParagraph {
+        DraftParagraph {
+            index,
+            source: source.into(),
+            draft: draft.into(),
+            missing_names: Vec::new(),
+        }
+    }
+
+    fn noted(name: &str, original: &str, gender: Gender, note: &str) -> MergedCharacter {
+        MergedCharacter {
+            name: name.into(),
+            notes: vec![note.into()],
+            chapters: vec!["1".into()],
+            original: original.into(),
+            gender,
+        }
+    }
+
+    #[test]
+    fn cleanup_prompt_sends_the_batchs_context() {
+        let mut first = draft(4, "林雷点了点头。", "Linley a frappé la tête.");
+        first.missing_names = vec!["Doehring".into()];
+        let batch = [first, draft(6, "“你来了。”德林说。", "dit Doehring.")];
+        let glossary = parse_glossary("林雷 = Linley (he)\n德林 = Doehring (he)\n沃顿 = Wharton");
+        let characters = [
+            noted("Linley", "林雷", Gender::Male, "A young mage."),
+            noted("Wharton", "沃顿", Gender::Male, "Linley's brother."),
+        ];
+        let previous = [
+            "Un.".to_string(),
+            "Deux.".into(),
+            "Trois.".into(),
+            "Quatre.".into(),
+        ];
+        let context = CleanupContext {
+            summary: "Linley trains with the ring spirit Doehring Cowart in Wushan town.",
+            previous: &previous,
+            characters: &characters,
+            glossary: &glossary,
+        };
+        let prompt = cleanup_prompt(&batch, Some("zh"), "fr", &context, BatchSize::Local);
+        let user = &prompt.user;
+        assert!(user.contains("- 林雷 → Linley (he)"));
+        assert!(user.contains("- 德林 → Doehring (he)"));
+        assert!(!user.contains("沃顿"), "unused names stay out");
+        assert!(user.contains("- Linley (he): A young mage."));
+        assert!(!user.contains("Wharton"));
+        assert!(!user.contains("Un."), "only the last few paragraphs");
+        assert!(user.contains("Deux.\nTrois.\nQuatre."));
+        assert!(user.contains("ring spirit"));
+        assert!(user.contains("[1]\nOriginal: 林雷点了点头。\nDraft: Linley a frappé la tête.\n(The draft lost Doehring; put it back.)\n[2]"));
+        assert!(user.trim_end().ends_with("numbered the same way."));
+        assert!(prompt.system.contains("French"));
+    }
+
+    #[test]
+    fn cleanup_context_gives_way_to_names_when_short_of_room() {
+        let batch = [draft(0, "林雷点了点头。", "Linley nodded.")];
+        let glossary = parse_glossary("林雷 = Linley");
+        let previous = ["a".repeat(600), "b".repeat(600), "c".repeat(600)];
+        let summary = "y ".repeat(2000);
+        let context = CleanupContext {
+            summary: &summary,
+            previous: &previous,
+            characters: &[],
+            glossary: &glossary,
+        };
+        let prompt = cleanup_prompt(&batch, None, "en", &context, BatchSize::Local);
+        let user = &prompt.user;
+        assert!(user.contains("- 林雷 → Linley"));
+        assert!(user.contains(&"c".repeat(600)) && user.contains(&"b".repeat(600)));
+        assert!(
+            !user.contains("aaa"),
+            "the oldest paragraph is dropped first"
+        );
+        let before_batch = user[..user.find("[1]").unwrap()].chars().count();
+        assert!(before_batch < 1500 + 250, "context stays near the budget");
+    }
+
+    #[test]
+    fn cleanup_keeps_the_draft_when_the_reply_is_unusable() {
+        let batch = [
+            draft(2, "他点了点头。", "Il a frappé la tête."),
+            draft(5, "“你来了。”", "« Tu es là. »"),
+            draft(
+                7,
+                "林雷笑了，然后转身离开了房间。",
+                "Linley sourit, puis quitta la pièce.",
+            ),
+            draft(9, "天黑了。", "Il faisait nuit."),
+        ];
+        let reply = "[1] Draft: Il hocha la tête.\n[2] 你来了。\n[3] Linley.\n";
+        let finished = parse_cleanup(reply, &batch, "fr");
+        let texts: Vec<(&str, bool)> = finished
+            .iter()
+            .map(|p| (p.text.as_str(), p.cleaned))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("Il hocha la tête.", true),
+                ("« Tu es là. »", false),
+                ("Linley sourit, puis quitta la pièce.", false),
+                ("Il faisait nuit.", false),
+            ]
+        );
+        assert_eq!(
+            finished.iter().map(|p| p.index).collect::<Vec<_>>(),
+            [2, 5, 7, 9]
+        );
+    }
+
+    #[test]
+    fn draft_batches_split_on_the_original_text() {
+        let long = "字".repeat(800);
+        let paragraphs = [
+            draft(0, &long, "a"),
+            draft(1, &long, "b"),
+            draft(3, "短", "c"),
+        ];
+        let sizes: Vec<Vec<usize>> = draft_batches(&paragraphs, BatchSize::Local)
+            .iter()
+            .map(|b| b.iter().map(|p| p.index).collect())
+            .collect();
+        assert_eq!(sizes, [vec![0], vec![1, 3]]);
     }
 }
