@@ -134,6 +134,26 @@ pub async fn list_models(config: &CloudConfig) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+/// The request for one streamed chat turn. Only the universally supported fields: some newer
+/// models reject `max_tokens`/`temperature`, and the prompts already ask for short answers.
+/// Cloudflare Workers AI is the exception: many of its models stop at 256 tokens unless given a
+/// limit, and its thinking models spend the whole reply reasoning unless told not to.
+fn chat_body(config: &CloudConfig, prompt: &Prompt) -> Value {
+    let mut body = json!({
+        "model": config.model,
+        "stream": true,
+        "messages": [
+            { "role": "system", "content": prompt.system },
+            { "role": "user", "content": prompt.user },
+        ],
+    });
+    if config.base_url.contains("api.cloudflare.com") {
+        body["max_tokens"] = json!(prompt.max_tokens);
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
+    body
+}
+
 /// Runs one chat turn, streaming pieces to `on_text`, and returns the full reply.
 pub async fn generate(
     config: &CloudConfig,
@@ -144,16 +164,7 @@ pub async fn generate(
     if config.model.trim().is_empty() {
         bail!("Pick a model for the cloud provider in Settings");
     }
-    // Only the universally supported fields: some newer models reject
-    // `max_tokens`/`temperature`, and the prompts already ask for short answers.
-    let body = json!({
-        "model": config.model,
-        "stream": true,
-        "messages": [
-            { "role": "system", "content": prompt.system },
-            { "role": "user", "content": prompt.user },
-        ],
-    });
+    let body = chat_body(config, prompt);
     let mut response = config
         .request(&client()?, reqwest::Method::POST, "chat/completions")
         .json(&body)
@@ -373,5 +384,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Pick a model"));
+    }
+
+    #[test]
+    fn only_cloudflare_gets_a_token_limit_and_no_thinking() {
+        let prompt = Prompt {
+            system: "s".into(),
+            user: "u".into(),
+            max_tokens: 900,
+        };
+        let cloudflare = CloudConfig {
+            base_url: "https://api.cloudflare.com/client/v4/accounts/abc/ai/v1".into(),
+            model: "@cf/google/gemma-4-26b-a4b-it".into(),
+            api_key: None,
+        };
+        let body = chat_body(&cloudflare, &prompt);
+        assert_eq!(body["max_tokens"], 900);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+
+        let openai = CloudConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            ..cloudflare
+        };
+        let body = chat_body(&openai, &prompt);
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert_eq!(body["messages"][1]["content"], "u");
     }
 }
