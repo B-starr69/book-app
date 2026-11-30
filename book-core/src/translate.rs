@@ -3,7 +3,7 @@
 //! numbered batches and come back one per number, so each can be shown as soon
 //! as its batch is done and cached on its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -193,9 +193,10 @@ pub fn glossary_update(
         }
         // Already in the target's letters: the English-letters name, or the original itself
         // (Chinese names into Japanese).
-        let as_written = [character.name.trim(), term]
+        let name = bare_name(&character.name);
+        let as_written = [name.as_str(), term]
             .into_iter()
-            .find(|spelling| writes_like(spelling, to));
+            .find(|spelling| !spelling.is_empty() && writes_like(spelling, to));
         if let Some(translation) = as_written {
             update.ready.push(GlossaryEntry {
                 term: term.to_string(),
@@ -206,13 +207,23 @@ pub fn glossary_update(
         } else {
             update.to_translate.push(NameToTranslate {
                 term: term.to_string(),
-                name: character.name.trim().to_string(),
+                name,
                 gender: character.gender,
                 note: character.notes.first().cloned().unwrap_or_default(),
             });
         }
     }
     update
+}
+
+/// A name without the notes in parentheses the notes sometimes add, as in "Old Wang (the
+/// butcher)".
+fn bare_name(name: &str) -> String {
+    static NOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[(（][^)）]*[)）]").unwrap());
+    NOTE.replace_all(name, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Whether `name` is already written in the script language `to` uses.
@@ -272,12 +283,21 @@ pub fn parse_name_translations(
     let mut entries: Vec<GlossaryEntry> = Vec::new();
     for line in parse_glossary(reply) {
         let term = line.term.trim_start_matches(['-', '*', ' ']).trim();
-        let translation = line.translation.trim_matches(['*', '"', ' ']);
+        // "林雷 = Lin Lei = Il": a small model sometimes chains guesses; the first is the name.
+        let first = line
+            .translation
+            .split(['=', '→'])
+            .next()
+            .unwrap_or_default();
+        let translation = bare_name(first.trim_matches(['*', '"', ' ']));
+        let translation = translation.as_str();
         let Some(asked) = names.iter().find(|n| n.term == term) else {
             continue;
         };
+        // An echo of the original, even with a note added, isn't a translation.
         if entries.iter().any(|e| e.term == asked.term)
-            || translation == asked.term
+            || translation.is_empty()
+            || translation.contains(asked.term.as_str())
             || !writes_like(translation, to)
         {
             continue;
@@ -639,6 +659,38 @@ pub fn cleanup_prompt(
     }
 }
 
+/// The words of `text` worth comparing: longer words where words are spaced, else pairs of
+/// characters.
+fn words(text: &str, language: &str) -> HashSet<String> {
+    let lower = text.to_lowercase();
+    if matches!(language, "zh" | "ja" | "th" | "lo" | "my" | "km") {
+        let letters: Vec<char> = lower.chars().filter(|c| c.is_alphanumeric()).collect();
+        return letters.windows(2).map(|w| w.iter().collect()).collect();
+    }
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .map(str::to_string)
+        .collect()
+}
+
+/// How much of `draft` shows up in `reply`, and in how many words.
+fn overlap(reply: &HashSet<String>, draft: &HashSet<String>) -> (f32, usize) {
+    let shared = draft.intersection(reply).count();
+    (shared as f32 / draft.len().max(1) as f32, shared)
+}
+
+/// Whether a reply paragraph answers its own draft: small models sometimes shift numbering,
+/// merge neighbours into one paragraph or repeat them. A reply that matches another draft better
+/// than its own, or takes in most of another, is out of place.
+fn in_its_place(reply: &HashSet<String>, own: usize, drafts: &[HashSet<String>]) -> bool {
+    let (own_share, _) = overlap(reply, &drafts[own]);
+    drafts.iter().enumerate().all(|(j, draft)| {
+        let (share, shared) = overlap(reply, draft);
+        j == own || shared < 2 || (share <= own_share && share < 0.5)
+    })
+}
+
 /// A paragraph after the cleanup pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinishedParagraph {
@@ -662,6 +714,7 @@ pub fn parse_cleanup(reply: &str, batch: &[DraftParagraph], to: &str) -> Vec<Fin
         .map(|(i, p)| (i, p.source.clone()))
         .collect();
     let mut replies = parse_translation(reply, &keyed);
+    let draft_words: Vec<HashSet<String>> = batch.iter().map(|p| words(&p.draft, to)).collect();
     batch
         .iter()
         .enumerate()
@@ -675,6 +728,7 @@ pub fn parse_cleanup(reply: &str, batch: &[DraftParagraph], to: &str) -> Vec<Fin
                     !text.starts_with("Original")
                         && len * 5 >= draft * 2
                         && looks_translated(&paragraph.source, text, to)
+                        && in_its_place(&words(text, to), i, &draft_words)
                 });
             FinishedParagraph {
                 index: paragraph.index,
@@ -1164,5 +1218,73 @@ Magus = Mage (rank)",
             .map(|b| b.iter().map(|p| p.index).collect())
             .collect();
         assert_eq!(sizes, [vec![0], vec![1, 3]]);
+    }
+
+    #[test]
+    fn cleanup_rejects_replies_out_of_their_place() {
+        let batch = [
+            draft(
+                0,
+                "林雷走进房间，德林看着他说：“你来了。”",
+                "Lin Lei est entré dans la pièce, et Delain a regardé et a dit: \"Oh, tu es là.",
+            ),
+            draft(
+                1,
+                "林雷点点头，把剑递给了德林。",
+                "Lin Lei a frappé la tête et a remis l'épée à Delain.",
+            ),
+            draft(
+                2,
+                "德林笑了，他告诉林雷明天再来。",
+                "Delain sourit et dit à Lin Lei qu'il reviendra demain.",
+            ),
+        ];
+        // A real reply from the 3B model: merged, shifted, then repeated.
+        let shifted =
+            "[1] Lin Lei est entré dans la pièce, et Delain a regardé et a dit: \"Tu es là.\"\n\
+            Lin Lei a hoché la tête, puis il a remis l'épée à Delain.\n\
+            [2] Delain sourit, et il a informé Lin Lei qu'il reviendrait demain.\n\
+            [3] Lin Lei est entré dans la pièce, et Delain a regardé et a dit: \"Oh, tu es là.\"\n\
+            Lin Lei a hoché la tête, puis il a remis l'épée à Delain.";
+        let finished = parse_cleanup(shifted, &batch, "fr");
+        assert!(finished.iter().all(|p| !p.cleaned), "{finished:?}");
+
+        let aligned =
+            "[1] Lin Lei entra dans la pièce ; Delain le regarda et dit : « Tu es là. »\n\
+            [2] Lin Lei hocha la tête et remit l'épée à Delain.\n\
+            [3] Delain sourit et dit à Lin Lei de revenir demain.";
+        let finished = parse_cleanup(aligned, &batch, "fr");
+        assert!(finished.iter().all(|p| p.cleaned), "{finished:?}");
+    }
+
+    #[test]
+    fn notes_in_parentheses_stay_out_of_glossary_names() {
+        let characters = [
+            noted(
+                "林雷 (the main character)",
+                "林雷",
+                Gender::Male,
+                "the hero",
+            ),
+            noted("Old Wang (the butcher)", "老王", Gender::Male, "sells meat"),
+        ];
+        let update = glossary_update(&characters, &[], "en");
+        assert_eq!(update.ready.len(), 1);
+        assert_eq!(update.ready[0].translation, "Old Wang");
+        assert_eq!(update.to_translate[0].name, "林雷");
+
+        let names = &update.to_translate;
+        let reply = "林雷 = 林雷 (the main character)";
+        assert!(parse_name_translations(reply, names, "en").is_empty());
+        let reply = "林雷 = Lin Lei = Il (he)";
+        assert_eq!(
+            parse_name_translations(reply, names, "en")[0].translation,
+            "Lin Lei"
+        );
+        let reply = "林雷 = Lin Lei (the hero)";
+        assert_eq!(
+            parse_name_translations(reply, names, "en")[0].translation,
+            "Lin Lei"
+        );
     }
 }

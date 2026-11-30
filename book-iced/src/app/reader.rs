@@ -621,7 +621,10 @@ impl MyApp {
                 | crate::html_parser::ReaderBlock::Heading(..)
                     if translated.is_some() =>
                 {
-                    let color = if is_active_tts {
+                    // A draft still waiting to be polished shows dimmed.
+                    let color = if self.is_draft_block(idx) {
+                        theme::TEXT_SLATE_500
+                    } else if is_active_tts {
                         theme::TEXT_SLATE_50
                     } else {
                         theme::TEXT_SLATE_200

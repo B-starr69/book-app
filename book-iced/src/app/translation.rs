@@ -1,11 +1,15 @@
-//! Reader translation: translates the open chapter with the reading
-//! assistant's engine (on-device or cloud) or an offline NLLB model, shows it
-//! in place of or beside the original, and caches it per chapter and language.
+//! Reader translation, in three steps: the reading assistant reads the open
+//! chapter for its characters and summary and keeps the book's glossary of
+//! names up to date; an offline NLLB model drafts each paragraph with those
+//! names locked in; and the assistant polishes the drafts with the story so
+//! far. Drafts show dimmed until polished; the result is cached per chapter
+//! and language.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use book_core::ai::prompts::{self, ChapterNotes, ChapterNotesEntry, MergedCharacter};
 use book_core::nllb::{self, NllbModel};
 use book_core::translate::{self, BatchSize, ChapterTranslation, GlossaryEntry};
 use book_core::tts::{LANGUAGES, detect_language, format_size, language_name};
@@ -19,7 +23,7 @@ use crate::helpers::{bold_text, space_fill_x};
 use crate::html_parser::ReaderBlock;
 use crate::theme;
 
-use super::ai::{AiBackend, Engine, generate_text};
+use super::ai::{AiBackend, AiMessage, Engine, StoryContext, generate_text};
 use super::listing::{primary_button, secondary_button};
 use super::tts::tts_block_text;
 use super::{Message, MyApp};
@@ -27,7 +31,6 @@ use super::{Message, MyApp};
 const SETTING_TARGET: &str = "translation.target";
 const SETTING_MODE: &str = "translation.mode";
 const SETTING_AUTO_BOOKS: &str = "translation.auto_books";
-const SETTING_TRANSLATOR: &str = "translation.engine";
 const GLOSSARY_PREFIX: &str = "translation.glossary:";
 
 /// (source id, book id, chapter id, target language)
@@ -61,47 +64,6 @@ impl ShowMode {
     }
 }
 
-/// What translates: the reading assistant's LLM, or a dedicated NLLB model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Translator {
-    #[default]
-    Assistant,
-    Nllb(&'static NllbModel),
-}
-
-impl Translator {
-    fn setting(self) -> &'static str {
-        match self {
-            Translator::Assistant => "assistant",
-            Translator::Nllb(model) => model.id,
-        }
-    }
-
-    fn from_setting(value: &str) -> Option<Self> {
-        match value {
-            "assistant" => Some(Translator::Assistant),
-            id if cfg!(feature = "local-mt") => nllb::model(id).map(Translator::Nllb),
-            _ => None,
-        }
-    }
-
-    /// The translators this build offers.
-    fn all() -> Vec<Translator> {
-        let mut all = vec![Translator::Assistant];
-        if cfg!(feature = "local-mt") {
-            all.extend(nllb::MODELS.iter().map(Translator::Nllb));
-        }
-        all
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Translator::Assistant => "Reading assistant",
-            Translator::Nllb(model) => model.name,
-        }
-    }
-}
-
 /// An NLLB model being downloaded.
 pub struct NllbDownload {
     pub model: &'static NllbModel,
@@ -112,9 +74,7 @@ pub struct NllbDownload {
 
 #[derive(Default)]
 pub struct TranslationState {
-    pub translator: Translator,
     pub nllb_download: Option<NllbDownload>,
-    #[cfg(feature = "local-mt")]
     nllb: Arc<nllb::NllbEngine>,
     /// Language to translate into (ISO 639-1).
     pub target: String,
@@ -125,6 +85,10 @@ pub struct TranslationState {
     /// Language the open chapter is written in, when known.
     pub source_language: Option<String>,
     job: Option<Job>,
+    /// Which step the running job is on.
+    stage: Option<Stage>,
+    /// Drafts shown, dimmed, until their polished translation arrives.
+    drafts: Option<(ChapterKey, HashMap<usize, String>)>,
     /// Work queued until the on-device model finishes loading.
     waiting_for_engine: Option<AfterEngine>,
     pub error: Option<String>,
@@ -153,6 +117,17 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 
+/// The steps of a chapter translation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stage {
+    /// The assistant reads the chapter for its characters and summary; carries its progress.
+    Reading(String),
+    /// New characters' names go into the glossary.
+    Glossary,
+    /// Drafting and polishing, batch by batch.
+    Translating,
+}
+
 /// A language in the target picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetLanguage {
@@ -172,7 +147,6 @@ pub enum TranslationMessage {
         target: Option<String>,
         mode: Option<String>,
         auto_books: Option<String>,
-        translator: Option<String>,
     },
     TogglePanel,
     ClosePanel,
@@ -182,7 +156,17 @@ pub enum TranslationMessage {
     Stop,
     Retranslate,
     Loaded(ChapterKey, Option<ChapterTranslation>),
+    Stage(ChapterKey, Stage),
+    /// Machine drafts, shown until polished.
+    Drafted(ChapterKey, Vec<(usize, String)>),
+    /// Polished translations, saved.
     Progress(ChapterKey, Vec<(usize, String)>),
+    /// The assistant read the chapter for translating it.
+    NotesSaved {
+        book: (String, String),
+        chapter_id: String,
+        notes: ChapterNotes,
+    },
     Finished(ChapterKey, Result<(), String>),
     SetAuto(bool),
     GlossaryLoaded((String, String, String), Vec<GlossaryEntry>),
@@ -191,7 +175,6 @@ pub enum TranslationMessage {
     GlossarySaved,
     FillGlossary,
     GlossaryFilled((String, String, String), Result<usize, String>),
-    SetTranslator(Translator),
     DownloadNllb(&'static NllbModel),
     NllbProgress(u64, u64),
     NllbDownloaded(Result<(), String>),
@@ -224,7 +207,6 @@ impl MyApp {
                     target: get(SETTING_TARGET).await,
                     mode: get(SETTING_MODE).await,
                     auto_books: get(SETTING_AUTO_BOOKS).await,
-                    translator: get(SETTING_TRANSLATOR).await,
                 }
             },
             Message::Translation,
@@ -256,20 +238,45 @@ impl MyApp {
         if self.translation.mode == ShowMode::Original {
             return None;
         }
-        let (key, translation) = self.translation.current.as_ref()?;
-        if Some(key) != self.chapter_key().as_ref() {
-            return None;
-        }
-        translation.blocks.get(index)?.as_deref()
+        let open = self.chapter_key()?;
+        let finished = self
+            .translation
+            .current
+            .as_ref()
+            .filter(|(key, _)| *key == open)
+            .and_then(|(_, translation)| translation.blocks.get(index)?.as_deref());
+        finished.or_else(|| self.draft_block(&open, index))
+    }
+
+    fn draft_block(&self, open: &ChapterKey, index: usize) -> Option<&str> {
+        let (key, drafts) = self.translation.drafts.as_ref()?;
+        (key == open).then(|| drafts.get(&index).map(String::as_str))?
+    }
+
+    /// Whether block `index` shows a machine draft that hasn't been polished yet.
+    pub(super) fn is_draft_block(&self, index: usize) -> bool {
+        let Some(open) = self.chapter_key() else {
+            return false;
+        };
+        let finished = self.translation.current.as_ref().is_some_and(|(key, t)| {
+            *key == open && t.blocks.get(index).is_some_and(Option::is_some)
+        });
+        !finished && self.draft_block(&open, index).is_some()
     }
 
     pub(super) fn showing_translation(&self) -> bool {
+        let has_drafts = self
+            .translation
+            .drafts
+            .as_ref()
+            .is_some_and(|(_, drafts)| !drafts.is_empty());
         self.translation.mode != ShowMode::Original
-            && self
-                .translation
-                .current
-                .as_ref()
-                .is_some_and(|(_, t)| t.done_count() > 0)
+            && (has_drafts
+                || self
+                    .translation
+                    .current
+                    .as_ref()
+                    .is_some_and(|(_, t)| t.done_count() > 0))
     }
 
     /// What read-aloud says for block `index`: the translation when it's shown.
@@ -291,6 +298,8 @@ impl MyApp {
             job.cancel.store(true, Ordering::Relaxed);
         }
         self.translation.current = None;
+        self.translation.drafts = None;
+        self.translation.stage = None;
         self.translation.error = None;
         self.translation.source_language = self.chapter_source_language();
         Task::batch([self.load_cached_translation(), self.load_glossary()])
@@ -460,47 +469,27 @@ impl MyApp {
         Err(self.load_engine())
     }
 
-    /// What translates this chapter, and the id stored with its translation.
-    fn translation_backend(&mut self) -> Result<(Backend, String), Task<Message>> {
-        match self.translation.translator {
-            Translator::Assistant => {
-                let engine = self.translation_engine(AfterEngine::Translate)?;
-                let size = match self.ai.backend {
-                    AiBackend::Local => BatchSize::Local,
-                    AiBackend::Cloud => BatchSize::Cloud,
-                };
-                let backend = Backend::Llm {
-                    engine,
-                    size,
-                    glossary: self.glossary_entries(),
-                };
-                Ok((backend, self.engine_id()))
+    /// Why the reading assistant can't run, found without loading anything. Translation needs
+    /// it: it reads the story for context and polishes every draft.
+    fn missing_assistant(&self) -> Option<String> {
+        match self.ai.backend {
+            AiBackend::Cloud => self
+                .ai
+                .cloud
+                .missing()
+                .map(|missing| format!("Cloud translation: {missing}")),
+            AiBackend::Local
+                if self.ai.engine.is_none()
+                    && !book_core::ai::is_model_downloaded(self.ai.model()) =>
+            {
+                Some(
+                    "Translation needs the reading assistant: it reads the story and polishes \
+                     each draft. Download its model, or pick a cloud provider, in Settings → \
+                     Reading assistant."
+                        .into(),
+                )
             }
-            Translator::Nllb(model) => {
-                if !nllb::is_downloaded(model) {
-                    self.translation.error = Some(format!(
-                        "Download {} first ({}), or pick the reading assistant.",
-                        model.name,
-                        format_size(model.size_bytes())
-                    ));
-                    return Err(Task::none());
-                }
-                #[cfg(feature = "local-mt")]
-                {
-                    let backend = Backend::Nllb {
-                        engine: self.translation.nllb.clone(),
-                        model,
-                        glossary: self.glossary_entries(),
-                    };
-                    Ok((backend, model.engine_id()))
-                }
-                #[cfg(not(feature = "local-mt"))]
-                {
-                    self.translation.error =
-                        Some("This build can't run NLLB; pick the reading assistant.".into());
-                    Err(Task::none())
-                }
-            }
+            AiBackend::Local => None,
         }
     }
 
@@ -511,11 +500,32 @@ impl MyApp {
         if self.translation.job.as_ref().is_some_and(|j| j.key == key) {
             return Task::none();
         }
-        let (backend, engine_id) = match self.translation_backend() {
-            Ok(backend) => backend,
+        if let Some(missing) = self.missing_assistant() {
+            self.translation.error = Some(missing);
+            return Task::none();
+        }
+        self.start_pipeline(key)
+    }
+
+    fn start_pipeline(&mut self, key: ChapterKey) -> Task<Message> {
+        let Some(model) = draft_model(nllb::MODELS) else {
+            self.translation.error = Some(format!(
+                "Download the offline draft model below first ({}).",
+                format_size(nllb::MODELS[0].size_bytes())
+            ));
+            return Task::none();
+        };
+        let engine = match self.translation_engine(AfterEngine::Translate) {
+            Ok(engine) => engine,
             Err(task) => return task,
         };
-        let Some((_, blocks)) = &self.active_chapter else {
+        let size = match self.ai.backend {
+            AiBackend::Local => BatchSize::Local,
+            AiBackend::Cloud => BatchSize::Cloud,
+        };
+        let engine_id = format!("pipeline:v1:{}+{}", model.id, self.engine_id());
+        let story = self.translation_context();
+        let Some((chapter, blocks)) = &self.active_chapter else {
             return Task::none();
         };
         let translation = match &self.translation.current {
@@ -529,6 +539,8 @@ impl MyApp {
             .map(|(i, block)| (i, tts_block_text(block)))
             .filter(|(_, text)| !text.is_empty())
             .collect();
+        let chapter_title = chapter.title.clone();
+        let chapter_text = super::ai::blocks_text(blocks);
         self.translation.current = Some((key.clone(), translation.clone()));
         if self.translation.mode == ShowMode::Original {
             self.translation.mode = ShowMode::Translated;
@@ -543,14 +555,24 @@ impl MyApp {
             cancel: cancel.clone(),
         });
         self.translation.error = None;
+        self.translation.stage = None;
+        self.translation.drafts = Some((key.clone(), HashMap::new()));
         let job = TranslationJob {
-            backend,
+            engine,
+            size,
+            nllb: self.translation.nllb.clone(),
+            model,
             db: self.database.clone(),
             from: self.translation.source_language.clone(),
             key: key.clone(),
             translation,
             paragraphs,
             cancel,
+            chapter_title,
+            chapter_text,
+            notes_model_id: self.engine_id(),
+            story,
+            glossary: self.glossary_entries(),
         };
         Task::run(
             iced::stream::channel(32, async move |mut out| {
@@ -573,11 +595,7 @@ impl MyApp {
                 target,
                 mode,
                 auto_books,
-                translator,
             } => {
-                if let Some(translator) = translator.as_deref().and_then(Translator::from_setting) {
-                    self.translation.translator = translator;
-                }
                 self.translation.target = target
                     .filter(|t| LANGUAGES.iter().any(|(c, _)| c == t))
                     .unwrap_or_else(system_language);
@@ -623,6 +641,7 @@ impl MyApp {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
                 self.translation.current = None;
+                self.translation.drafts = None;
                 let (Some(key), Some(db)) = (self.chapter_key(), self.database.clone()) else {
                     return Task::none();
                 };
@@ -647,7 +666,28 @@ impl MyApp {
                 }
                 Task::none()
             }
+            TranslationMessage::Stage(key, stage) => {
+                if self.translation.job.as_ref().is_some_and(|j| j.key == key) {
+                    self.translation.stage = Some(stage);
+                }
+                Task::none()
+            }
+            TranslationMessage::Drafted(key, drafts) => {
+                if let Some((drafts_key, shown)) = &mut self.translation.drafts
+                    && *drafts_key == key
+                {
+                    shown.extend(drafts);
+                }
+                Task::none()
+            }
             TranslationMessage::Progress(key, done) => {
+                if let Some((drafts_key, shown)) = &mut self.translation.drafts
+                    && *drafts_key == key
+                {
+                    for (index, _) in &done {
+                        shown.remove(index);
+                    }
+                }
                 if let Some((current_key, translation)) = &mut self.translation.current
                     && *current_key == key
                 {
@@ -659,9 +699,28 @@ impl MyApp {
                 }
                 Task::none()
             }
+            TranslationMessage::NotesSaved {
+                book,
+                chapter_id,
+                notes,
+            } => self.update_ai(AiMessage::ChapterNotesSaved {
+                book,
+                chapter_id,
+                notes,
+            }),
             TranslationMessage::Finished(key, result) => {
                 if self.translation.job.as_ref().is_some_and(|j| j.key == key) {
                     self.translation.job = None;
+                    self.translation.stage = None;
+                }
+                // Drafts left by a stopped job were never polished or saved.
+                if self
+                    .translation
+                    .drafts
+                    .as_ref()
+                    .is_some_and(|(k, _)| *k == key)
+                {
+                    self.translation.drafts = None;
                 }
                 if let Err(e) = result
                     && !e.contains(&book_core::ai::Cancelled.to_string())
@@ -758,11 +817,6 @@ impl MyApp {
                 }
                 Task::none()
             }
-            TranslationMessage::SetTranslator(translator) => {
-                self.translation.translator = translator;
-                self.translation.error = None;
-                self.save_setting(SETTING_TRANSLATOR, translator.setting().to_string())
-            }
             TranslationMessage::DownloadNllb(model) => self.download_nllb(model),
             TranslationMessage::NllbProgress(done, total) => {
                 if let Some(download) = &mut self.translation.nllb_download {
@@ -795,12 +849,9 @@ impl MyApp {
                 {
                     return Task::none();
                 }
-                if self.translation.translator == Translator::Nllb(model)
-                    && let Some(job) = self.translation.job.take()
-                {
+                if let Some(job) = self.translation.job.take() {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
-                #[cfg(feature = "local-mt")]
                 self.translation.nllb.unload();
                 if let Err(e) = nllb::delete(model) {
                     self.translation.error = Some(format!("{e:#}"));
@@ -966,21 +1017,6 @@ impl MyApp {
         ]
         .spacing(6);
 
-        let translators = Translator::all()
-            .into_iter()
-            .fold(row![].spacing(6), |r, t| {
-                r.push(choice_button(
-                    t.label(),
-                    state.translator == t,
-                    Message::Translation(TranslationMessage::SetTranslator(t)),
-                ))
-            });
-        let translator_row = column![
-            text("Translate with").size(12).color(theme::TEXT_SLATE_400),
-            translators,
-        ]
-        .spacing(4);
-
         let (done, total) = self.translation_progress();
         let status: Element<'_, Message> = if state.waiting_for_engine.is_some() {
             text("Loading the on-device model…")
@@ -988,10 +1024,19 @@ impl MyApp {
                 .color(theme::TEXT_SLATE_400)
                 .into()
         } else if state.job.is_some() {
+            let step = match &state.stage {
+                None => "Getting the story so far…".to_string(),
+                Some(Stage::Reading(progress)) if progress.is_empty() => {
+                    "Step 1 of 3: reading the chapter for context…".to_string()
+                }
+                Some(Stage::Reading(progress)) => format!("Step 1 of 3: {progress}…"),
+                Some(Stage::Glossary) => "Step 2 of 3: adding new names to the glossary…".into(),
+                Some(Stage::Translating) => {
+                    format!("Step 3 of 3: translating… {done} of {total} paragraphs")
+                }
+            };
             row![
-                text(format!("Translating… {done} of {total} paragraphs"))
-                    .size(12)
-                    .color(theme::ACCENT_INDIGO_400),
+                text(step).size(12).color(theme::ACCENT_INDIGO_400),
                 space_fill_x(),
                 secondary_button("Stop", Message::Translation(TranslationMessage::Stop)),
             ]
@@ -1025,20 +1070,15 @@ impl MyApp {
         };
 
         let same_language = state.source_language.as_deref() == Some(state.target.as_str());
-        let engine_note = match (state.translator, self.ai.backend) {
-            (Translator::Nllb(model), _) => format!(
-                "Translates offline with {}, keeping the glossary's names.",
-                model.name
-            ),
-            (Translator::Assistant, AiBackend::Local) => format!(
-                "Uses the reading assistant's on-device model ({}). Change it in Settings.",
-                self.ai.model().name
-            ),
-            (Translator::Assistant, AiBackend::Cloud) => format!(
-                "Uses the reading assistant's cloud model ({}). Change it in Settings.",
-                self.ai.cloud.model
-            ),
+        let assistant = match self.ai.backend {
+            AiBackend::Local => format!("its on-device model, {}", self.ai.model().name),
+            AiBackend::Cloud => format!("its cloud model, {}", self.ai.cloud.model),
         };
+        let engine_note = format!(
+            "The reading assistant ({assistant}) reads each chapter and keeps names consistent. \
+             An offline model drafts every paragraph, then the assistant polishes the drafts \
+             with the story so far. Change the assistant in Settings."
+        );
 
         let auto = toggler(self.book_is_auto())
             .label("Translate this book automatically")
@@ -1071,11 +1111,7 @@ impl MyApp {
             ));
         }
 
-        let mut body = column![header, target_row, translator_row].spacing(10);
-        if let Translator::Nllb(model) = state.translator {
-            body = body.push(self.render_nllb_model(model));
-        }
-        body = body.push(modes).push(status);
+        let mut body = column![header, target_row, modes, status].spacing(10);
         if same_language {
             body = body.push(
                 text(format!(
@@ -1103,6 +1139,7 @@ impl MyApp {
             glossary = glossary.push(text(status).size(11).color(theme::TEXT_SLATE_400));
         }
         body = body.push(glossary);
+        body = body.push(self.render_nllb_models());
         body = body.push(text(engine_note).size(11).color(theme::TEXT_SLATE_500));
 
         let card = container(body)
@@ -1143,7 +1180,29 @@ impl MyApp {
             .into()
     }
 
-    /// The chosen NLLB model: download it, follow the download, or delete it.
+    /// The offline draft models: download, follow the download, or delete each.
+    fn render_nllb_models(&self) -> Element<'_, Message> {
+        let mut models = column![
+            bold_text("Offline draft model")
+                .size(12)
+                .color(theme::TEXT_SLATE_300),
+            text("Drafts every paragraph on this device. The largest one downloaded is used.")
+                .size(11)
+                .color(theme::TEXT_SLATE_500),
+        ]
+        .spacing(6);
+        for model in nllb::MODELS {
+            models = models.push(self.render_nllb_model(model));
+        }
+        models
+            .push(
+                text(nllb::LICENSE_NOTE)
+                    .size(10)
+                    .color(theme::TEXT_SLATE_500),
+            )
+            .into()
+    }
+
     fn render_nllb_model(&self, model: &'static NllbModel) -> Element<'_, Message> {
         let size = format_size(model.size_bytes());
         let action: Element<'_, Message> = match &self.translation.nllb_download {
@@ -1162,7 +1221,7 @@ impl MyApp {
             .spacing(8)
             .align_y(Alignment::Center)
             .into(),
-            Some(d) => text(format!("Downloading {}…", d.model.name))
+            Some(_) => text("Waiting for the other download…")
                 .size(12)
                 .color(theme::TEXT_SLATE_400)
                 .into(),
@@ -1179,20 +1238,17 @@ impl MyApp {
             .align_y(Alignment::Center)
             .into(),
             None => primary_button_owned(
-                format!("Download {} ({size})", model.name),
+                format!("Download ({size})"),
                 Message::Translation(TranslationMessage::DownloadNllb(model)),
             ),
         };
         column![
-            text(model.description)
+            text(format!("{}: {}", model.name, model.description))
                 .size(11)
                 .color(theme::TEXT_SLATE_400),
             action,
-            text(nllb::LICENSE_NOTE)
-                .size(10)
-                .color(theme::TEXT_SLATE_500),
         ]
-        .spacing(6)
+        .spacing(4)
         .into()
     }
 
@@ -1337,52 +1393,306 @@ async fn fill_glossary(
     Ok(saved)
 }
 
-/// What a translation job runs on.
-enum Backend {
-    Llm {
-        engine: Engine,
-        size: BatchSize,
-        glossary: Vec<GlossaryEntry>,
-    },
-    #[cfg(feature = "local-mt")]
-    Nllb {
-        engine: Arc<nllb::NllbEngine>,
-        model: &'static NllbModel,
-        glossary: Vec<GlossaryEntry>,
-    },
+/// The draft model: the largest of `models` that's downloaded.
+pub(super) fn draft_model(models: &'static [NllbModel]) -> Option<&'static NllbModel> {
+    models
+        .iter()
+        .filter(|model| nllb::is_downloaded(model))
+        .max_by_key(|model| model.size_bytes())
 }
 
-/// Paragraphs NLLB translates between progress updates.
-#[cfg(feature = "local-mt")]
-const NLLB_BATCH: usize = 6;
+/// How many polished paragraphs before a batch the assistant sees.
+const PREVIOUS_PARAGRAPHS: usize = 3;
+
+/// What the assistant knows about the story when it polishes this chapter.
+struct ChapterStory {
+    /// The recap so far, then this chapter's summary.
+    summary: String,
+    characters: Vec<MergedCharacter>,
+}
 
 /// One chapter's translation, run off the UI thread.
 struct TranslationJob {
-    backend: Backend,
+    /// The reading assistant, which reads the chapter and polishes the drafts.
+    engine: Engine,
+    size: BatchSize,
+    nllb: Arc<nllb::NllbEngine>,
+    /// The draft model.
+    model: &'static NllbModel,
     db: Option<Arc<book_core::Database>>,
     from: Option<String>,
     key: ChapterKey,
     translation: ChapterTranslation,
     paragraphs: Vec<(usize, String)>,
     cancel: Arc<AtomicBool>,
+    chapter_title: String,
+    chapter_text: String,
+    /// Stored with chapter notes the job writes.
+    notes_model_id: String,
+    story: StoryContext,
+    /// The glossary to use when there's no database to keep one in.
+    glossary: Vec<GlossaryEntry>,
 }
 
 impl TranslationJob {
-    /// Translates batch by batch, saving and reporting after each. Paragraphs a
-    /// batch reply skipped or left untranslated are retried on their own, then
-    /// through English; any still failing are left for later and reported.
-    async fn run(self, tx: UnboundedSender<TranslationMessage>) -> Result<(), String> {
-        match &self.backend {
-            Backend::Llm { size, .. } => {
-                let size = *size;
-                self.run_llm(size, tx).await
-            }
-            #[cfg(feature = "local-mt")]
-            Backend::Nllb { engine, model, .. } => {
-                let (engine, model) = (engine.clone(), *model);
-                self.run_nllb(engine, model, tx).await
+    /// Gets the story so far, brings the glossary up to date, then drafts and polishes batch by
+    /// batch, saving and reporting after each.
+    async fn run(mut self, tx: UnboundedSender<TranslationMessage>) -> Result<(), String> {
+        let story = self.chapter_story(&tx).await?;
+        let glossary = self.update_glossary(&story.characters, &tx).await?;
+        self.draft_and_polish(&story, &glossary, &tx).await
+    }
+
+    fn stage(&self, tx: &UnboundedSender<TranslationMessage>, stage: Stage) {
+        let _ = tx.send(TranslationMessage::Stage(self.key.clone(), stage));
+    }
+
+    /// The characters and summary to translate with. The open chapter's notes are read first
+    /// when it has none, or only ones from before notes recorded gender and spelling.
+    async fn chapter_story(
+        &self,
+        tx: &UnboundedSender<TranslationMessage>,
+    ) -> Result<ChapterStory, String> {
+        let (source, book, chapter_id, _) = &self.key;
+        let mut stored = None;
+        if let Some(db) = &self.db {
+            let outdated = db
+                .get_outdated_note_chapters(source, book, prompts::NOTES_VERSION)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !outdated.contains_key(chapter_id) {
+                stored = db
+                    .get_chapter_notes(source, book)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .remove(chapter_id);
             }
         }
+        let notes = match stored {
+            Some(notes) => notes,
+            None if self.chapter_text.trim().is_empty() => ChapterNotes::default(),
+            None => self.read_chapter(tx).await?,
+        };
+
+        let mut entries = self.story.entries_before.clone();
+        entries.push(ChapterNotesEntry {
+            chapter_title: self.chapter_title.clone(),
+            notes: notes.clone(),
+        });
+        let entries = prompts::without_ignored(entries, &self.story.ignored);
+        let summary = [
+            self.story.recap.clone().unwrap_or_default(),
+            notes.summary.trim().to_string(),
+        ]
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+        Ok(ChapterStory {
+            summary,
+            characters: prompts::merge_characters(&entries),
+        })
+    }
+
+    /// Has the assistant read the open chapter, and saves its notes as the assistant's own.
+    async fn read_chapter(
+        &self,
+        tx: &UnboundedSender<TranslationMessage>,
+    ) -> Result<ChapterNotes, String> {
+        self.stage(tx, Stage::Reading(String::new()));
+        let (ai_tx, mut ai_rx) = tokio::sync::mpsc::unbounded_channel();
+        let forward = {
+            let (tx, key) = (tx.clone(), self.key.clone());
+            tokio::spawn(async move {
+                while let Some(message) = ai_rx.recv().await {
+                    if let AiMessage::Status(progress) = message {
+                        let _ = tx.send(TranslationMessage::Stage(
+                            key.clone(),
+                            Stage::Reading(progress),
+                        ));
+                    }
+                }
+            })
+        };
+        let label = format!("Reading {}", self.chapter_title);
+        let notes = super::ai::read_chapter(
+            self.engine.clone(),
+            &self.chapter_title,
+            &label,
+            &self.chapter_text,
+            self.cancel.clone(),
+            ai_tx,
+        )
+        .await;
+        let _ = forward.await;
+        let notes = notes?;
+        if let Some(db) = &self.db {
+            let (source, book, chapter_id, _) = &self.key;
+            let book = (source.clone(), book.clone());
+            super::ai::save_chapter_notes(db, &book, chapter_id, &self.notes_model_id, &notes)
+                .await?;
+            let _ = tx.send(TranslationMessage::NotesSaved {
+                book,
+                chapter_id: chapter_id.clone(),
+                notes: notes.clone(),
+            });
+        }
+        Ok(notes)
+    }
+
+    /// Adds the characters' names the glossary lacks, and returns the glossary to use.
+    async fn update_glossary(
+        &self,
+        characters: &[MergedCharacter],
+        tx: &UnboundedSender<TranslationMessage>,
+    ) -> Result<Vec<GlossaryEntry>, String> {
+        let Some(db) = &self.db else {
+            return Ok(self.glossary.clone());
+        };
+        let (source, book, _, to) = &self.key;
+        let stored = db
+            .get_glossary(source, book, to)
+            .await
+            .map_err(|e| e.to_string())?;
+        let update = translate::glossary_update(characters, &stored, to);
+        if update.ready.is_empty() && update.to_translate.is_empty() {
+            return Ok(stored);
+        }
+        self.stage(tx, Stage::Glossary);
+        let glossary_key = (source.clone(), book.clone(), to.clone());
+        let saved = fill_glossary(
+            db.clone(),
+            Some(self.engine.clone()),
+            glossary_key.clone(),
+            update,
+            self.cancel.clone(),
+        )
+        .await?;
+        if saved > 0 {
+            let _ = tx.send(TranslationMessage::GlossaryFilled(glossary_key, Ok(saved)));
+        }
+        db.get_glossary(source, book, to)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Drafts each batch with NLLB, shows the drafts, and replaces them with the assistant's
+    /// polished version. A paragraph the assistant didn't return usably keeps its draft.
+    async fn draft_and_polish(
+        &mut self,
+        story: &ChapterStory,
+        glossary: &[GlossaryEntry],
+        tx: &UnboundedSender<TranslationMessage>,
+    ) -> Result<(), String> {
+        self.stage(tx, Stage::Translating);
+        let to = self.key.3.clone();
+        let paragraphs = std::mem::take(&mut self.paragraphs);
+        let mut unpolished = 0;
+        for batch in translate::batches(&paragraphs, self.size) {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(book_core::ai::Cancelled.to_string());
+            }
+            let texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
+            let from = self
+                .from
+                .clone()
+                .or_else(|| detect_language(&texts.join(" ")).map(str::to_string))
+                .unwrap_or_else(|| "en".to_string());
+            let translated = {
+                let (nllb, model, cancel) = (self.nllb.clone(), self.model, self.cancel.clone());
+                let (glossary, from, to) = (glossary.to_vec(), from.clone(), to.clone());
+                tokio::task::spawn_blocking(move || {
+                    nllb.translate(model, &texts, &glossary, &from, &to, &cancel)
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .await
+                .map_err(|e| e.to_string())??
+            };
+            let drafts: Vec<translate::DraftParagraph> = batch
+                .iter()
+                .zip(translated)
+                .map(|((index, source), draft)| translate::DraftParagraph {
+                    index: *index,
+                    source: source.clone(),
+                    draft: draft.text,
+                    missing_names: draft.missing_names,
+                })
+                .collect();
+            let shown = drafts
+                .iter()
+                .filter(|d| !d.draft.is_empty())
+                .map(|d| (d.index, d.draft.clone()))
+                .collect();
+            let _ = tx.send(TranslationMessage::Drafted(self.key.clone(), shown));
+
+            let mut finished = self.polish(&drafts, story, glossary, &from).await?;
+            // A small model may lose its place in a batch; what it got wrong gets a second go
+            // on its own.
+            if drafts.len() > 1 {
+                for slot in finished.iter_mut().filter(|p| !p.cleaned) {
+                    let alone: Vec<translate::DraftParagraph> = drafts
+                        .iter()
+                        .filter(|d| d.index == slot.index)
+                        .cloned()
+                        .collect();
+                    if let Some(again) = self.polish(&alone, story, glossary, &from).await?.pop()
+                        && again.cleaned
+                    {
+                        *slot = again;
+                    }
+                }
+            }
+            unpolished += finished.iter().filter(|p| !p.cleaned).count();
+            let done = finished
+                .into_iter()
+                .filter(|p| !p.text.is_empty())
+                .map(|p| (p.index, p.text))
+                .collect();
+            self.record(done, tx).await?;
+        }
+        if unpolished > 0 {
+            return Err(format!(
+                "{unpolished} paragraph{} couldn't be polished and show the offline draft. \
+                 Translate again to retry.",
+                if unpolished == 1 { "" } else { "s" },
+            ));
+        }
+        Ok(())
+    }
+
+    /// One request to the assistant to polish `drafts`.
+    async fn polish(
+        &self,
+        drafts: &[translate::DraftParagraph],
+        story: &ChapterStory,
+        glossary: &[GlossaryEntry],
+        from: &str,
+    ) -> Result<Vec<translate::FinishedParagraph>, String> {
+        let to = &self.key.3;
+        let previous = self.polished_before(drafts[0].index);
+        let context = translate::CleanupContext {
+            summary: &story.summary,
+            previous: &previous,
+            characters: &story.characters,
+            glossary,
+        };
+        let prompt = translate::cleanup_prompt(drafts, Some(from), to, &context, self.size);
+        let reply = generate_text(self.engine.clone(), prompt, self.cancel.clone()).await?;
+        Ok(translate::parse_cleanup(&reply, drafts, to))
+    }
+
+    /// The last few translated paragraphs before block `index`, oldest first.
+    fn polished_before(&self, index: usize) -> Vec<String> {
+        let mut previous: Vec<String> = self.translation.blocks
+            [..index.min(self.translation.blocks.len())]
+            .iter()
+            .rev()
+            .flatten()
+            .take(PREVIOUS_PARAGRAPHS)
+            .cloned()
+            .collect();
+        previous.reverse();
+        previous
     }
 
     /// Saves the translation so far and reports the newly translated blocks.
@@ -1404,145 +1714,6 @@ impl TranslationJob {
         }
         let _ = tx.send(TranslationMessage::Progress(self.key.clone(), done));
         Ok(())
-    }
-
-    /// NLLB needs the source language: the chapter's, else detected per batch.
-    #[cfg(feature = "local-mt")]
-    async fn run_nllb(
-        mut self,
-        engine: Arc<nllb::NllbEngine>,
-        model: &'static NllbModel,
-        tx: UnboundedSender<TranslationMessage>,
-    ) -> Result<(), String> {
-        let to = self.key.3.clone();
-        let paragraphs = std::mem::take(&mut self.paragraphs);
-        for batch in paragraphs.chunks(NLLB_BATCH) {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err(book_core::ai::Cancelled.to_string());
-            }
-            let texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
-            let from = self
-                .from
-                .clone()
-                .or_else(|| detect_language(&texts.join(" ")).map(str::to_string))
-                .unwrap_or_else(|| "en".to_string());
-            let glossary = match &self.backend {
-                Backend::Nllb { glossary, .. } => glossary.clone(),
-                _ => Vec::new(),
-            };
-            let (engine, cancel, to) = (engine.clone(), self.cancel.clone(), to.clone());
-            let translated = tokio::task::spawn_blocking(move || {
-                engine
-                    .translate(model, &texts, &glossary, &from, &to, &cancel)
-                    .map_err(|e| format!("{e:#}"))
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-            // Names NLLB changed anyway are for the cleanup pass, once there is one.
-            let done = batch
-                .iter()
-                .map(|(index, _)| *index)
-                .zip(translated.into_iter().map(|p| p.text))
-                .filter(|(_, text)| !text.is_empty())
-                .collect();
-            self.record(done, &tx).await?;
-        }
-        Ok(())
-    }
-
-    async fn run_llm(
-        mut self,
-        size: BatchSize,
-        tx: UnboundedSender<TranslationMessage>,
-    ) -> Result<(), String> {
-        let to = self.key.3.clone();
-        let mut failed = 0;
-        for batch in translate::batches(&self.paragraphs, size) {
-            let mut done = self.translate(&batch, self.from.as_deref(), &to).await?;
-            let missed: Vec<(usize, String)> = batch
-                .iter()
-                .filter(|(i, _)| !done.contains_key(i))
-                .cloned()
-                .collect();
-            for paragraph in missed {
-                match self.translate_alone(&paragraph, &to).await? {
-                    Some(text) => {
-                        done.insert(paragraph.0, text);
-                    }
-                    None => failed += 1,
-                }
-            }
-            self.record(done.into_iter().collect(), &tx).await?;
-        }
-        if failed > 0 {
-            return Err(format!(
-                "{failed} paragraph{} couldn't be translated into {} by this model; they're \
-                 shown in the original. A larger or cloud model handles this language pair better.",
-                if failed == 1 { "" } else { "s" },
-                language_name(&to),
-            ));
-        }
-        Ok(())
-    }
-
-    /// One paragraph on its own, then via English if that fails.
-    async fn translate_alone(
-        &self,
-        paragraph: &(usize, String),
-        to: &str,
-    ) -> Result<Option<String>, String> {
-        let single = std::slice::from_ref(paragraph);
-        let index = paragraph.0;
-        if let Some(text) = self
-            .translate(single, self.from.as_deref(), to)
-            .await?
-            .remove(&index)
-        {
-            return Ok(Some(text));
-        }
-        if to == "en" || self.from.as_deref() == Some("en") {
-            return Ok(None);
-        }
-        let Some(english) = self
-            .translate(single, self.from.as_deref(), "en")
-            .await?
-            .remove(&index)
-        else {
-            return Ok(None);
-        };
-        let via_english = [(index, english)];
-        Ok(self
-            .translate(&via_english, Some("en"), to)
-            .await?
-            .remove(&index))
-    }
-
-    /// Translations from one request, keeping only paragraphs that really
-    /// came back in the target language.
-    async fn translate(
-        &self,
-        batch: &[(usize, String)],
-        from: Option<&str>,
-        to: &str,
-    ) -> Result<HashMap<usize, String>, String> {
-        // Only an LLM job gets here; the pattern is irrefutable without NLLB.
-        #[allow(irrefutable_let_patterns)]
-        let Backend::Llm {
-            engine, glossary, ..
-        } = &self.backend
-        else {
-            return Ok(HashMap::new());
-        };
-        let prompt = translate::translation_prompt(batch, from, to, glossary);
-        let reply = generate_text(engine.clone(), prompt, self.cancel.clone()).await?;
-        let mut parsed = translate::parse_translation(&reply, batch);
-        parsed.retain(|index, text| {
-            batch
-                .iter()
-                .find(|(i, _)| i == index)
-                .is_some_and(|(_, original)| translate::looks_translated(original, text, to))
-        });
-        Ok(parsed)
     }
 }
 
@@ -1669,30 +1840,61 @@ mod tests {
     }
 
     #[test]
-    fn nllb_needs_its_model_and_keeps_the_choice_in_settings() {
+    fn drafts_show_dimmed_until_polished_and_go_when_stopped() {
         let mut app = reading_app();
+        let _ = app.update_translation(TranslationMessage::Loaded(
+            key(),
+            Some(ChapterTranslation::new(3, "pipeline")),
+        ));
+        app.translation.drafts = Some((key(), HashMap::new()));
+        let _ = app.update_translation(TranslationMessage::Drafted(
+            key(),
+            vec![
+                (0, "Chapter one".to_string()),
+                (2, "Linley lifted the sword.".to_string()),
+            ],
+        ));
+        assert!(app.showing_translation());
+        assert_eq!(app.translated_block(2), Some("Linley lifted the sword."));
+        assert!(app.is_draft_block(2));
+        // Drafts aren't finished translation.
+        assert_eq!(app.translation_progress(), (0, 2));
+
+        let _ = app.update_translation(TranslationMessage::Progress(
+            key(),
+            vec![(2, "Linley raised the wooden sword.".to_string())],
+        ));
+        assert_eq!(
+            app.translated_block(2),
+            Some("Linley raised the wooden sword.")
+        );
+        assert!(!app.is_draft_block(2));
+        assert!(app.is_draft_block(0));
+
+        let _ = app.update_translation(TranslationMessage::Finished(
+            key(),
+            Err(book_core::ai::Cancelled.to_string()),
+        ));
+        assert_eq!(app.translated_block(0), None, "an unpolished draft goes");
+        assert_eq!(
+            app.translated_block(2),
+            Some("Linley raised the wooden sword.")
+        );
+        assert!(app.translation.error.is_none());
+    }
+
+    #[test]
+    fn only_a_downloaded_model_drafts() {
         let model = NllbModel {
             id: "nllb-test",
             name: "NLLB Test",
             files: &[("model.bin", 1)],
             ..nllb::MODELS[0].clone()
         };
-        let model: &'static NllbModel = Box::leak(Box::new(model));
-        let _ = app.update_translation(TranslationMessage::SetTranslator(Translator::Nllb(model)));
-        let _ = app.update_translation(TranslationMessage::Translate);
-        assert!(app.translation.job.is_none());
-        let error = app.translation.error.clone().unwrap_or_default();
-        assert!(error.starts_with("Download NLLB Test first"), "{error}");
-
-        assert_eq!(
-            Translator::from_setting("assistant"),
-            Some(Translator::Assistant)
-        );
-        assert_eq!(Translator::from_setting("nope"), None);
-        if cfg!(feature = "local-mt") {
-            let first = Translator::Nllb(&nllb::MODELS[0]);
-            assert_eq!(Translator::from_setting(first.setting()), Some(first));
-            assert!(Translator::all().contains(&first));
+        let models: &'static [NllbModel] = Box::leak(Box::new([model]));
+        assert_eq!(draft_model(models), None);
+        if let Some(model) = draft_model(nllb::MODELS) {
+            assert!(nllb::is_downloaded(model));
         }
     }
 
@@ -1793,5 +1995,84 @@ mod tests {
                 ..Default::default()
             }]
         );
+    }
+
+    /// The whole pipeline on the real models: the reading assistant reads the chapter, fills
+    /// the glossary, and polishes NLLB's drafts. Needs the default assistant model and an NLLB
+    /// model downloaded; run with `--ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_pipeline_translates_a_chapter() {
+        let path = "pipeline-live-test.db";
+        let db = temp_db(path).await;
+        let llm_path = book_core::ai::model_path(&book_core::ai::MODELS[0]);
+        let llm = tokio::task::spawn_blocking(move || {
+            book_core::ai::local::LocalLlm::load(&llm_path, true)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let paragraphs: Vec<(usize, String)> = [
+            "林雷走进房间，德林看着他说：“你来了。”",
+            "林雷点点头，把剑递给了德林。",
+            "德林笑了，他告诉林雷明天再来。",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (i, t.to_string()))
+        .collect();
+        let mut chapter_key = key();
+        chapter_key.3 = "fr".to_string();
+        let job = TranslationJob {
+            engine: Engine::Local(Arc::new(llm)),
+            size: BatchSize::Local,
+            nllb: Arc::new(nllb::NllbEngine::new()),
+            model: draft_model(nllb::MODELS).expect("an NLLB model"),
+            db: Some(db.clone()),
+            from: Some("zh".into()),
+            key: chapter_key.clone(),
+            translation: ChapterTranslation::new(3, "pipeline:test"),
+            paragraphs: paragraphs.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            chapter_title: "第一章".into(),
+            chapter_text: paragraphs
+                .iter()
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            notes_model_id: "test".into(),
+            story: StoryContext::default(),
+            glossary: Vec::new(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = job.run(tx).await;
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                TranslationMessage::Stage(_, stage) => eprintln!("stage: {stage:?}"),
+                TranslationMessage::NotesSaved { notes, .. } => {
+                    eprintln!("notes: {notes:?}")
+                }
+                TranslationMessage::Drafted(_, d) => eprintln!("drafts: {d:?}"),
+                TranslationMessage::Progress(_, d) => eprintln!("polished: {d:?}"),
+                _ => {}
+            }
+        }
+        let glossary = db.get_glossary("local", "book", "fr").await.unwrap();
+        eprintln!("glossary: {}", translate::format_glossary(&glossary));
+        let glossary = glossary.clone();
+        let stored = db
+            .get_translation("local", "book", "c1", "fr")
+            .await
+            .unwrap()
+            .unwrap();
+        drop(db);
+        let _ = std::fs::remove_file(path);
+        eprintln!("result: {result:?}");
+        // A paragraph the small model didn't polish usably keeps its draft and is reported.
+        if let Err(e) = &result {
+            assert!(e.contains("couldn't be polished"), "{e}");
+        }
+        assert_eq!(stored.done_count(), 3, "{stored:?}");
+        assert!(glossary.iter().all(|e| !e.translation.contains('=')));
     }
 }

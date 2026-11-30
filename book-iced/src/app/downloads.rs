@@ -15,7 +15,7 @@ use crate::theme;
 
 use super::ai::{AiBackend, AiMessage};
 use super::listing::{primary_button, secondary_button};
-use super::translation::{TranslationMessage, Translator};
+use super::translation::{TranslationMessage, draft_model};
 use super::voices::VoiceMessage;
 use super::{Message, MyApp};
 
@@ -176,13 +176,11 @@ impl MyApp {
             content = content.push(self.assistant_row(model));
         }
 
-        if cfg!(feature = "local-mt") {
-            content = content.push(space_y(4.0)).push(section("Translation"));
-            for model in nllb::MODELS {
-                content = content.push(self.translation_row(model));
-            }
-            content = content.push(muted(nllb::LICENSE_NOTE.into()));
+        content = content.push(space_y(4.0)).push(section("Translation"));
+        for model in nllb::MODELS {
+            content = content.push(self.translation_row(model));
         }
+        content = content.push(muted(nllb::LICENSE_NOTE.into()));
 
         content = content.push(space_y(4.0)).push(section("Voices"));
         if self.voice_library.installed.is_empty() {
@@ -256,7 +254,7 @@ impl MyApp {
     }
 
     fn translation_row(&self, model: &'static nllb::NllbModel) -> Element<'_, Message> {
-        let in_use = self.translation.translator == Translator::Nllb(model);
+        let in_use = draft_model(nllb::MODELS) == Some(model);
         let installed = nllb::is_downloaded(model);
         let action = match &self.translation.nllb_download {
             Some(d) if d.model == model => download_progress(

@@ -226,6 +226,14 @@ pub struct AiState {
     pub linked_blocks: Vec<Vec<LinkedSpan>>,
 }
 
+/// The notes a chapter translation starts from; see `MyApp::translation_context`.
+#[derive(Debug, Clone, Default)]
+pub struct StoryContext {
+    pub entries_before: Vec<ChapterNotesEntry>,
+    pub ignored: Vec<String>,
+    pub recap: Option<String>,
+}
+
 /// A piece of paragraph text and the character it names, if any.
 #[derive(Debug, Clone)]
 pub struct LinkedSpan {
@@ -1094,6 +1102,33 @@ impl MyApp {
         let mut entries = self.ai.earlier_entries.clone();
         entries.extend(self.read_entries());
         prompts::without_ignored(entries, &self.ai.ignored)
+    }
+
+    /// What translating the open chapter can use from the notes: everything known before it
+    /// (earlier volumes included, hidden characters left out), who's hidden, and the recap when
+    /// it doesn't run past the reader.
+    pub(super) fn translation_context(&self) -> StoryContext {
+        let is_current =
+            self.ai.notes_book.is_some() && self.ai.notes_book == self.current_book_key();
+        if !is_current {
+            return StoryContext::default();
+        }
+        let read = self.read_chapters();
+        let before = &read[..read.len().saturating_sub(1)];
+        let mut entries = self.ai.earlier_entries.clone();
+        entries.extend(before.iter().filter_map(|c| {
+            Some(ChapterNotesEntry {
+                chapter_title: c.title.clone(),
+                notes: self.ai.notes.get(&c.id)?.clone(),
+            })
+        }));
+        StoryContext {
+            entries_before: prompts::without_ignored(entries, &self.ai.ignored),
+            ignored: self.ai.ignored.clone(),
+            recap: self
+                .spoiler_free(self.ai.story.as_ref())
+                .map(|note| note.content.clone()),
+        }
     }
 
     /// Re-finds character names in the open chapter. Only chapters up to the reader's position
@@ -2159,7 +2194,7 @@ fn book_chapters(book: &Book) -> &[Chapter] {
     }
 }
 
-fn blocks_text(blocks: &[crate::html_parser::ReaderBlock]) -> String {
+pub(super) fn blocks_text(blocks: &[crate::html_parser::ReaderBlock]) -> String {
     blocks
         .iter()
         .map(tts_block_text)
@@ -2184,7 +2219,7 @@ async fn load_chapter_text(
 }
 
 /// Saves a chapter's notes and drops what was built on the old ones, so nothing stale lingers.
-async fn save_chapter_notes(
+pub(super) async fn save_chapter_notes(
     db: &Database,
     (source_id, book_id): &BookKey,
     chapter_id: &str,
@@ -2391,7 +2426,7 @@ fn link_spans(spans: &[ReaderSpan], index: &prompts::CharacterIndex) -> Vec<Link
 }
 
 /// Makes notes for a whole chapter, a part at a time if it's too long for one prompt.
-async fn read_chapter(
+pub(super) async fn read_chapter(
     engine: Engine,
     title: &str,
     label: &str,

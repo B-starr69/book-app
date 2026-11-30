@@ -5,7 +5,8 @@ edition = "2024"
 
 [dependencies]
 iced = { version = "0.14.0", features = ["image", "tokio"] }
-book-core = { path = "../book-core", default-features = false }
+# Offline translation (NLLB through CTranslate2) drafts every translation, so it is always on.
+book-core = { path = "../book-core", default-features = false, features = ["local-mt"] }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync"] }
 
 anyhow = "1.0"
@@ -20,10 +21,8 @@ regex = "1.10"
 rfd = "0.15"
 
 [features]
-default = ["vulkan", "local-tts", "local-mt"]
+default = ["vulkan", "local-tts"]
 # Offline voices (Piper, Kokoro) through sherpa-onnx.
 local-tts = ["book-core/local-tts"]
-# Offline translation (NLLB) through CTranslate2.
-local-mt = ["book-core/local-mt"]
 # GPU offload for the reading assistant (needs vulkan-loader-devel, vulkan-headers, glslc).
 vulkan = ["book-core/vulkan"]
