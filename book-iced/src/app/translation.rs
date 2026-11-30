@@ -32,6 +32,28 @@ const SETTING_TARGET: &str = "translation.target";
 const SETTING_MODE: &str = "translation.mode";
 const SETTING_AUTO_BOOKS: &str = "translation.auto_books";
 const GLOSSARY_PREFIX: &str = "translation.glossary:";
+/// Starts the engine id stored with translations from the pipeline, as
+/// `pipeline:v1:<draft model>+<assistant>`. Earlier ones were translated without story context.
+const PIPELINE_V1: &str = "pipeline:v1:";
+
+/// Whether a stored translation was made with story context.
+fn has_context(engine_id: &str) -> bool {
+    engine_id.starts_with("pipeline:")
+}
+
+/// What made a stored translation, for the panel.
+fn engine_label(engine_id: &str) -> String {
+    match engine_id
+        .strip_prefix(PIPELINE_V1)
+        .and_then(|rest| rest.split_once('+'))
+    {
+        Some((draft, assistant)) => format!(
+            "{} + {assistant}",
+            nllb::model(draft).map_or(draft, |model| model.name)
+        ),
+        None => engine_id.to_string(),
+    }
+}
 
 /// (source id, book id, chapter id, target language)
 pub type ChapterKey = (String, String, String, String);
@@ -500,19 +522,27 @@ impl MyApp {
         if self.translation.job.as_ref().is_some_and(|j| j.key == key) {
             return Task::none();
         }
-        if let Some(missing) = self.missing_assistant() {
+        if let Some(missing) = self.translation_blocker() {
             self.translation.error = Some(missing);
             return Task::none();
         }
         self.start_pipeline(key)
     }
 
+    /// Why a translation can't start: no reading assistant, or no draft model.
+    fn translation_blocker(&self) -> Option<String> {
+        self.missing_assistant().or_else(|| {
+            draft_model(nllb::MODELS).is_none().then(|| {
+                format!(
+                    "Download the offline draft model below first ({}).",
+                    format_size(nllb::MODELS[0].size_bytes())
+                )
+            })
+        })
+    }
+
     fn start_pipeline(&mut self, key: ChapterKey) -> Task<Message> {
         let Some(model) = draft_model(nllb::MODELS) else {
-            self.translation.error = Some(format!(
-                "Download the offline draft model below first ({}).",
-                format_size(nllb::MODELS[0].size_bytes())
-            ));
             return Task::none();
         };
         let engine = match self.translation_engine(AfterEngine::Translate) {
@@ -523,7 +553,7 @@ impl MyApp {
             AiBackend::Local => BatchSize::Local,
             AiBackend::Cloud => BatchSize::Cloud,
         };
-        let engine_id = format!("pipeline:v1:{}+{}", model.id, self.engine_id());
+        let engine_id = format!("{PIPELINE_V1}{}+{}", model.id, self.engine_id());
         let story = self.translation_context();
         let Some((chapter, blocks)) = &self.active_chapter else {
             return Task::none();
@@ -637,6 +667,11 @@ impl MyApp {
                 Task::none()
             }
             TranslationMessage::Retranslate => {
+                // Keep the old translation unless a new one can be made.
+                if let Some(missing) = self.translation_blocker() {
+                    self.translation.error = Some(missing);
+                    return Task::none();
+                }
                 if let Some(job) = self.translation.job.take() {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
@@ -1042,31 +1077,55 @@ impl MyApp {
             ]
             .align_y(Alignment::Center)
             .into()
-        } else if total > 0 && done >= total {
+        } else {
             let engine = state
                 .current
                 .as_ref()
-                .map(|(_, t)| t.engine_id.clone())
-                .unwrap_or_default();
-            row![
-                text(format!("✓ Translated ({engine})"))
-                    .size(12)
-                    .color(theme::TEXT_SLATE_400),
-                space_fill_x(),
-                secondary_button(
-                    "Translate again",
-                    Message::Translation(TranslationMessage::Retranslate)
-                ),
-            ]
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            let label = if done > 0 {
-                format!("Continue ({done} of {total} done)")
-            } else {
-                "Translate chapter".to_string()
-            };
-            primary_button_owned(label, Message::Translation(TranslationMessage::Translate))
+                .filter(|(_, t)| t.done_count() > 0)
+                .map(|(_, t)| t.engine_id.clone());
+            let retranslate = Message::Translation(TranslationMessage::Retranslate);
+            let translate = Message::Translation(TranslationMessage::Translate);
+            match engine {
+                // Kept as it is until asked: the old translation still reads fine.
+                Some(engine) if !has_context(&engine) => {
+                    let mut actions = row![primary_button_owned(
+                        "Retranslate with context".into(),
+                        retranslate
+                    )]
+                    .spacing(6);
+                    if done < total {
+                        actions = actions.push(secondary_button("Continue", translate));
+                    }
+                    column![
+                        text(format!(
+                            "Translated before story context ({engine}): names and genders may \
+                             not match from chapter to chapter."
+                        ))
+                        .size(12)
+                        .color(theme::STAR_AMBER),
+                        actions,
+                    ]
+                    .spacing(6)
+                    .into()
+                }
+                Some(engine) if total > 0 && done >= total => row![
+                    text(format!("✓ Translated ({})", engine_label(&engine)))
+                        .size(12)
+                        .color(theme::TEXT_SLATE_400),
+                    space_fill_x(),
+                    secondary_button("Translate again", retranslate),
+                ]
+                .align_y(Alignment::Center)
+                .into(),
+                _ => {
+                    let label = if done > 0 {
+                        format!("Continue ({done} of {total} done)")
+                    } else {
+                        "Translate chapter".to_string()
+                    };
+                    primary_button_owned(label, translate)
+                }
+            }
         };
 
         let same_language = state.source_language.as_deref() == Some(state.target.as_str());
@@ -1995,6 +2054,35 @@ mod tests {
                 ..Default::default()
             }]
         );
+    }
+
+    #[test]
+    fn old_translations_are_told_apart_from_ones_with_context() {
+        assert!(!has_context("qwen2.5-3b-instruct"));
+        assert!(!has_context("nllb-600m"));
+        let id = format!("{PIPELINE_V1}nllb-600m+openai:gpt-5");
+        assert!(has_context(&id));
+        assert_eq!(engine_label(&id), "NLLB 600M + openai:gpt-5");
+        assert_eq!(engine_label("qwen2.5-3b-instruct"), "qwen2.5-3b-instruct");
+    }
+
+    #[test]
+    fn retranslating_without_an_assistant_keeps_the_old_translation() {
+        let mut app = reading_app();
+        app.ai.backend = AiBackend::Cloud;
+        let old = ChapterTranslation {
+            blocks: vec![
+                Some("Chapter One".into()),
+                None,
+                Some("Linley raised it.".into()),
+            ],
+            engine_id: "qwen".into(),
+        };
+        let _ = app.update_translation(TranslationMessage::Loaded(key(), Some(old)));
+        let _ = app.update_translation(TranslationMessage::Retranslate);
+        assert_eq!(app.translated_block(2), Some("Linley raised it."));
+        let error = app.translation.error.clone().unwrap_or_default();
+        assert!(error.starts_with("Cloud translation: "), "{error}");
     }
 
     /// The whole pipeline on the real models: the reading assistant reads the chapter, fills
