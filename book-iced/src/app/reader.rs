@@ -7,6 +7,7 @@ use std::sync::Arc;
 use book_core::models::Book;
 
 use crate::helpers::{bold_text, space_fill_x, space_y};
+use crate::icons::{Icon, icon, icon_label};
 use crate::theme;
 
 use super::{Message, MyApp, TtsState, same_book};
@@ -128,51 +129,35 @@ fn reader_span<'a>(
 }
 
 fn nav_button<'a>(
-    label: &'a str,
+    forward: bool,
     target: Option<&book_core::models::Chapter>,
 ) -> Element<'a, Message> {
     let enabled = target.is_some();
-    button(bold_text(label).size(13).color(if enabled {
+    let color = if enabled {
         theme::TEXT_SLATE_50
     } else {
-        theme::TEXT_SLATE_400
-    }))
-    .on_press_maybe(target.map(|c| Message::LoadChapter(c.id.clone(), c.title.clone(), false)))
-    .padding(iced::Padding {
-        top: 10.0,
-        right: 14.0,
-        bottom: 10.0,
-        left: 14.0,
-    })
-    .style(move |_, status| {
-        if enabled {
-            button::Style {
-                background: Some(iced::Background::Color(
-                    if status == button::Status::Hovered {
-                        theme::ACCENT_INDIGO_600
-                    } else {
-                        theme::ACCENT_INDIGO_500
-                    },
-                )),
-                border: iced::Border {
-                    radius: 8.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
+        theme::TEXT_SLATE_500
+    };
+    let content = if forward {
+        row![
+            bold_text("Next chapter").size(13).color(color),
+            icon(Icon::ChevronRight, 16.0, color),
+        ]
+    } else {
+        row![
+            icon(Icon::ChevronLeft, 16.0, color),
+            bold_text("Previous").size(13).color(color),
+        ]
+    };
+    button(content.spacing(6).align_y(Alignment::Center))
+        .on_press_maybe(target.map(|c| Message::LoadChapter(c.id.clone(), c.title.clone(), false)))
+        .padding([10, 16])
+        .style(if forward {
+            theme::primary_button
         } else {
-            button::Style {
-                background: Some(iced::Background::Color(theme::BG_SLATE_800)),
-                border: iced::Border {
-                    color: theme::BORDER_SLATE_700,
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..Default::default()
-            }
-        }
-    })
-    .into()
+            theme::secondary_button
+        })
+        .into()
 }
 
 impl MyApp {
@@ -529,27 +514,8 @@ impl MyApp {
                 theme::TEXT_SLATE_500
             }))
             .on_press_maybe(enabled.then_some(Message::SetReaderFontSize(target)))
-            .padding(iced::Padding {
-                top: 8.0,
-                right: 10.0,
-                bottom: 8.0,
-                left: 10.0,
-            })
-            .style(|_, status| button::Style {
-                background: Some(iced::Background::Color(
-                    if status == button::Status::Hovered {
-                        theme::BG_SLATE_700
-                    } else {
-                        theme::BG_SLATE_800
-                    },
-                )),
-                border: iced::Border {
-                    color: theme::BORDER_SLATE_700,
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..Default::default()
-            })
+            .padding([8, 10])
+            .style(theme::secondary_button)
         };
         row![step("A−", size - 1.0), step("A+", size + 1.0)]
             .spacing(4)
@@ -563,37 +529,25 @@ impl MyApp {
         is_mobile: bool,
         _size: iced::Size,
     ) -> Element<'a, Message> {
-        let back_btn_text = if is_mobile {
-            "← Back"
-        } else {
-            "← Back to Book"
+        let back_label: String = match (&self.viewed_book, is_mobile) {
+            (Some(book), false) if !book.base().title.is_empty() => {
+                let title = &book.base().title;
+                match title.char_indices().nth(32) {
+                    Some((cut, _)) => format!("{}…", title[..cut].trim_end()),
+                    None => title.clone(),
+                }
+            }
+            _ => "Back".to_string(),
         };
-        let back_btn = button(
-            bold_text(back_btn_text)
-                .size(13)
-                .color(theme::TEXT_SLATE_50),
-        )
+        let back_btn = button(icon_label(
+            Icon::ArrowLeft,
+            back_label,
+            13,
+            theme::TEXT_SLATE_200,
+        ))
         .on_press(Message::CloseReader)
-        .style(|_, status| button::Style {
-            background: Some(iced::Background::Color(
-                if status == button::Status::Hovered {
-                    theme::ACCENT_INDIGO_600
-                } else {
-                    theme::ACCENT_INDIGO_500
-                },
-            )),
-            border: iced::Border {
-                radius: 8.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .padding(iced::Padding {
-            top: 8.0,
-            right: 14.0,
-            bottom: 8.0,
-            left: 14.0,
-        });
+        .padding([8, 12])
+        .style(theme::ghost_button);
 
         let (source_id, book_id) = if let Some(book) = &self.viewed_book {
             (book.source_id().to_string(), book.id().to_string())
@@ -601,8 +555,8 @@ impl MyApp {
             (String::new(), String::new())
         };
 
-        let prev_btn = nav_button("← Prev Chapter", self.adjacent_chapter(-1));
-        let next_btn = nav_button("Next Chapter →", self.adjacent_chapter(1));
+        let prev_btn = nav_button(false, self.adjacent_chapter(-1));
+        let next_btn = nav_button(true, self.adjacent_chapter(1));
 
         let nav_row = row![prev_btn, space_fill_x(), next_btn]
             .spacing(12)
@@ -656,6 +610,7 @@ impl MyApp {
                             .collect(),
                     };
                     rich_text(spans_vec)
+                        .line_height(1.6)
                         .on_link_click(|name: String| {
                             Message::Ai(super::ai::AiMessage::OpenCharacter(name))
                         })
@@ -690,15 +645,15 @@ impl MyApp {
                             .into()
                     } else {
                         container(
-                            text("📷 Loading Image...")
-                                .size(14)
-                                .color(theme::TEXT_SLATE_400),
+                            row![
+                                icon(Icon::Image, 16.0, theme::TEXT_SLATE_500),
+                                text("Loading image…").size(13).color(theme::TEXT_SLATE_400),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
                         )
-                        .padding(10)
-                        .style(|_| container::Style {
-                            background: Some(iced::Background::Color(theme::BG_SLATE_800)),
-                            ..Default::default()
-                        })
+                        .padding([14, 16])
+                        .style(theme::card)
                         .into()
                     }
                 }
@@ -710,11 +665,11 @@ impl MyApp {
                         .padding(12)
                         .width(Length::Fill)
                         .style(|_| container::Style {
-                            background: Some(iced::Background::Color(theme::BG_SLATE_800)),
+                            background: Some(iced::Background::Color(theme::ACCENT_INDIGO_MUTED)),
                             border: iced::Border {
                                 color: theme::ACCENT_INDIGO_500,
-                                width: 2.0,
-                                radius: 8.0.into(),
+                                width: 1.0,
+                                radius: 10.0.into(),
                             },
                             ..Default::default()
                         }),
@@ -731,34 +686,26 @@ impl MyApp {
                     TtsState::Playing {
                         block_index,
                         total_blocks,
-                    } => row![
-                        text("🔊").size(14),
-                        bold_text(format!(" TTS ({}/{})", block_index + 1, total_blocks))
-                            .size(12)
-                            .color(theme::TEXT_SLATE_50),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center)
+                    } => icon_label(
+                        Icon::Volume,
+                        format!("{}/{}", block_index + 1, total_blocks),
+                        12,
+                        theme::TEXT_SLATE_50,
+                    )
                     .into(),
                     TtsState::Paused {
                         block_index,
                         total_blocks,
-                    } => row![
-                        text("⏸").size(14),
-                        bold_text(format!(" Paused ({}/{})", block_index + 1, total_blocks))
-                            .size(12)
-                            .color(theme::TEXT_SLATE_300),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center)
+                    } => icon_label(
+                        Icon::Pause,
+                        format!("{}/{}", block_index + 1, total_blocks),
+                        12,
+                        theme::TEXT_SLATE_300,
+                    )
                     .into(),
-                    TtsState::Stopped => row![
-                        text("🎧").size(14),
-                        bold_text(" TTS").size(12).color(theme::TEXT_SLATE_50),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                    .into(),
+                    TtsState::Stopped => {
+                        icon_label(Icon::Headphones, "Listen", 12, theme::TEXT_SLATE_50).into()
+                    }
                 }
             };
 
@@ -767,12 +714,7 @@ impl MyApp {
 
             button(btn_content)
                 .on_press(Message::ToggleTtsPanel)
-                .padding(iced::Padding {
-                    top: 8.0,
-                    right: 12.0,
-                    bottom: 8.0,
-                    left: 12.0,
-                })
+                .padding([8, 12])
                 .style(move |_, status| {
                     let base_bg = if is_playing {
                         theme::ACCENT_INDIGO_600
@@ -816,18 +758,19 @@ impl MyApp {
         let reader_scroll_body = container(
             column![
                 title_header,
-                space_y(15.0),
+                space_y(24.0),
                 reader_column,
-                space_y(25.0),
+                space_y(32.0),
                 nav_row,
+                space_y(24.0),
             ]
             .width(Length::Fill),
         )
-        .max_width(780.0)
+        .max_width(760.0)
         .width(Length::Fill)
-        .padding(if is_mobile { 8 } else { 16 });
+        .padding(if is_mobile { [16, 14] } else { [36, 24] });
 
-        let content_col = column![
+        let toolbar = container(
             row![
                 back_btn,
                 space_fill_x(),
@@ -838,7 +781,21 @@ impl MyApp {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            space_y(10.0),
+        )
+        .width(Length::Fill)
+        .padding(if is_mobile { [6, 8] } else { [8, 16] })
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(theme::BG_SLATE_950)),
+            border: iced::Border {
+                color: theme::BORDER_SLATE_800,
+                width: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let content_col = column![
+            toolbar,
             scrollable(
                 container(reader_scroll_body)
                     .width(Length::Fill)
@@ -847,9 +804,7 @@ impl MyApp {
             .id(iced::widget::Id::new(READER_SCROLL_ID))
             .on_scroll(Message::ReaderScrolled)
             .height(Length::Fill),
-        ]
-        .spacing(6)
-        .padding(if is_mobile { 8 } else { 16 });
+        ];
 
         let reader_view = container(content_col)
             .width(Length::Fill)
@@ -865,36 +820,16 @@ impl MyApp {
         if self.show_tts_panel {
             let card_header = row![
                 row![
-                    text("🎧").size(16),
-                    bold_text("Text-to-Speech")
-                        .size(14)
-                        .color(theme::TEXT_SLATE_50),
+                    icon(Icon::Headphones, 17.0, theme::ACCENT_INDIGO_400),
+                    bold_text("Read aloud").size(14).color(theme::TEXT_SLATE_50),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
                 space_fill_x(),
-                button(bold_text("✕").size(13).color(theme::TEXT_SLATE_400))
+                button(icon(Icon::Close, 15.0, theme::TEXT_SLATE_400))
                     .on_press(Message::CloseTtsPanel)
-                    .padding(iced::Padding {
-                        top: 4.0,
-                        right: 8.0,
-                        bottom: 4.0,
-                        left: 8.0
-                    })
-                    .style(|_, status| button::Style {
-                        background: Some(iced::Background::Color(
-                            if status == button::Status::Hovered {
-                                theme::BG_SLATE_700
-                            } else {
-                                iced::Color::TRANSPARENT
-                            }
-                        )),
-                        border: iced::Border {
-                            radius: 6.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
+                    .padding(6)
+                    .style(theme::ghost_button),
             ]
             .align_y(Alignment::Center);
 
@@ -930,7 +865,7 @@ impl MyApp {
                         block_index,
                         total_blocks,
                     } => row![
-                        text("🔊").size(13),
+                        icon(Icon::Volume, 13.0, theme::ACCENT_INDIGO_400),
                         bold_text(format!(
                             "Reading block {} of {}",
                             block_index + 1,
@@ -945,7 +880,7 @@ impl MyApp {
                         block_index,
                         total_blocks,
                     } => row![
-                        text("⏸").size(13),
+                        icon(Icon::Pause, 13.0, theme::ACCENT_INDIGO_400),
                         bold_text(format!(
                             "Paused at block {} of {}",
                             block_index + 1,
@@ -959,7 +894,7 @@ impl MyApp {
                     TtsState::Stopped => {
                         let cur = self.active_tts_block.map(|b| b + 1).unwrap_or(1);
                         row![
-                            text("⏹").size(13),
+                            icon(Icon::Stop, 13.0, theme::ACCENT_INDIGO_400),
                             text(format!("Ready at block {} of {}", cur, total_blocks))
                                 .size(12)
                                 .color(theme::TEXT_SLATE_400),
@@ -969,152 +904,44 @@ impl MyApp {
                     }
                 };
 
-                let back_btn = button(bold_text("⏮ Back").size(12).color(theme::TEXT_SLATE_300))
+                let back_btn = button(icon(Icon::SkipBack, 14.0, theme::TEXT_SLATE_200))
                     .on_press(Message::TtsGoBack)
-                    .padding(iced::Padding {
-                        top: 8.0,
-                        right: 12.0,
-                        bottom: 8.0,
-                        left: 12.0,
-                    })
-                    .style(|_, status| button::Style {
-                        background: Some(iced::Background::Color(
-                            if status == button::Status::Hovered {
-                                theme::BG_SLATE_700
-                            } else {
-                                theme::BG_SLATE_800
-                            },
-                        )),
-                        border: iced::Border {
-                            radius: 6.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    });
+                    .padding([8, 14])
+                    .style(theme::secondary_button);
 
                 let play_pause_btn: Element<'a, Message> = match &self.tts_state {
                     TtsState::Playing { .. } => {
-                        button(bold_text("⏸ Pause").size(12).color(theme::TEXT_SLATE_50))
+                        button(icon_label(Icon::Pause, "Pause", 12, theme::TEXT_SLATE_50))
                             .on_press(Message::PauseTts)
-                            .padding(iced::Padding {
-                                top: 8.0,
-                                right: 16.0,
-                                bottom: 8.0,
-                                left: 16.0,
-                            })
-                            .style(|_, status| button::Style {
-                                background: Some(iced::Background::Color(
-                                    if status == button::Status::Hovered {
-                                        theme::BG_SLATE_700
-                                    } else {
-                                        theme::BG_SLATE_800
-                                    },
-                                )),
-                                border: iced::Border {
-                                    radius: 6.0.into(),
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            })
+                            .padding([8, 14])
+                            .style(theme::primary_button)
                             .into()
                     }
                     TtsState::Paused { .. } => {
-                        button(bold_text("▶ Resume").size(12).color(theme::TEXT_SLATE_50))
+                        button(icon_label(Icon::Play, "Resume", 12, theme::TEXT_SLATE_50))
                             .on_press(Message::ResumeTts)
-                            .padding(iced::Padding {
-                                top: 8.0,
-                                right: 16.0,
-                                bottom: 8.0,
-                                left: 16.0,
-                            })
-                            .style(|_, status| button::Style {
-                                background: Some(iced::Background::Color(
-                                    if status == button::Status::Hovered {
-                                        theme::ACCENT_INDIGO_600
-                                    } else {
-                                        theme::ACCENT_INDIGO_500
-                                    },
-                                )),
-                                border: iced::Border {
-                                    radius: 6.0.into(),
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            })
+                            .padding([8, 14])
+                            .style(theme::primary_button)
                             .into()
                     }
                     TtsState::Stopped => {
-                        button(bold_text("▶ Play").size(12).color(theme::TEXT_SLATE_50))
+                        button(icon_label(Icon::Play, "Play", 12, theme::TEXT_SLATE_50))
                             .on_press(Message::StartTts)
-                            .padding(iced::Padding {
-                                top: 8.0,
-                                right: 16.0,
-                                bottom: 8.0,
-                                left: 16.0,
-                            })
-                            .style(|_, status| button::Style {
-                                background: Some(iced::Background::Color(
-                                    if status == button::Status::Hovered {
-                                        theme::ACCENT_INDIGO_600
-                                    } else {
-                                        theme::ACCENT_INDIGO_500
-                                    },
-                                )),
-                                border: iced::Border {
-                                    radius: 6.0.into(),
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            })
+                            .padding([8, 14])
+                            .style(theme::primary_button)
                             .into()
                     }
                 };
 
-                let forward_btn = button(bold_text("Next ⏭").size(12).color(theme::TEXT_SLATE_300))
+                let forward_btn = button(icon(Icon::SkipForward, 14.0, theme::TEXT_SLATE_200))
                     .on_press(Message::TtsGoForward)
-                    .padding(iced::Padding {
-                        top: 8.0,
-                        right: 12.0,
-                        bottom: 8.0,
-                        left: 12.0,
-                    })
-                    .style(|_, status| button::Style {
-                        background: Some(iced::Background::Color(
-                            if status == button::Status::Hovered {
-                                theme::BG_SLATE_700
-                            } else {
-                                theme::BG_SLATE_800
-                            },
-                        )),
-                        border: iced::Border {
-                            radius: 6.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    });
+                    .padding([8, 14])
+                    .style(theme::secondary_button);
 
-                let stop_btn = button(bold_text("⏹ Stop").size(12).color(theme::TEXT_SLATE_300))
+                let stop_btn = button(icon(Icon::Stop, 14.0, theme::TEXT_SLATE_200))
                     .on_press(Message::StopTts)
-                    .padding(iced::Padding {
-                        top: 8.0,
-                        right: 12.0,
-                        bottom: 8.0,
-                        left: 12.0,
-                    })
-                    .style(|_, status| button::Style {
-                        background: Some(iced::Background::Color(
-                            if status == button::Status::Hovered {
-                                theme::BG_SLATE_700
-                            } else {
-                                theme::BG_SLATE_800
-                            },
-                        )),
-                        border: iced::Border {
-                            radius: 6.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    });
+                    .padding([8, 14])
+                    .style(theme::secondary_button);
 
                 let transport_row = row![back_btn, play_pause_btn, forward_btn, stop_btn,]
                     .spacing(8)
@@ -1143,7 +970,7 @@ impl MyApp {
                     })
                     .style(move |_, status| button::Style {
                         background: Some(iced::Background::Color(if is_selected {
-                            theme::ACCENT_INDIGO_600
+                            theme::ACCENT_INDIGO_MUTED
                         } else if status == button::Status::Hovered {
                             theme::BG_SLATE_700
                         } else {
@@ -1166,44 +993,29 @@ impl MyApp {
                 .width(Length::Fill)
                 .padding(7);
 
-                let preview_btn =
-                    button(bold_text("🔊 Preview").size(12).color(theme::TEXT_SLATE_50))
-                        .on_press(Message::TestTtsVoice)
-                        .padding(iced::Padding {
-                            top: 7.0,
-                            right: 10.0,
-                            bottom: 7.0,
-                            left: 10.0,
-                        })
-                        .style(|_, status| button::Style {
-                            background: Some(iced::Background::Color(
-                                if status == button::Status::Hovered {
-                                    theme::ACCENT_INDIGO_600
-                                } else {
-                                    theme::ACCENT_INDIGO_500
-                                },
-                            )),
-                            border: iced::Border {
-                                radius: 6.0.into(),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        });
+                let preview_btn = button(icon_label(
+                    Icon::Volume,
+                    "Preview",
+                    12,
+                    theme::TEXT_SLATE_50,
+                ))
+                .on_press(Message::TestTtsVoice)
+                .padding([8, 14])
+                .style(theme::secondary_button);
 
                 let is_on_device = self.tts_provider == crate::tts_manager::TtsProvider::OnDevice;
                 let is_cloud = self.tts_provider == crate::tts_manager::TtsProvider::Cloud;
 
-                let on_device_btn = button(
-                    row![
-                        text("💻").size(12),
-                        bold_text(" On-Device").size(11).color(if is_on_device {
-                            theme::TEXT_SLATE_50
-                        } else {
-                            theme::TEXT_SLATE_400
-                        }),
-                    ]
-                    .align_y(Alignment::Center),
-                )
+                let on_device_btn = button(icon_label(
+                    Icon::Laptop,
+                    "Offline",
+                    11,
+                    if is_on_device {
+                        theme::TEXT_SLATE_50
+                    } else {
+                        theme::TEXT_SLATE_400
+                    },
+                ))
                 .on_press(Message::SelectTtsProvider(
                     crate::tts_manager::TtsProvider::OnDevice,
                 ))
@@ -1215,7 +1027,7 @@ impl MyApp {
                 })
                 .style(move |_, status| button::Style {
                     background: Some(iced::Background::Color(if is_on_device {
-                        theme::ACCENT_INDIGO_600
+                        theme::ACCENT_INDIGO_MUTED
                     } else if status == button::Status::Hovered {
                         theme::BG_SLATE_700
                     } else {
@@ -1233,19 +1045,16 @@ impl MyApp {
                     ..Default::default()
                 });
 
-                let cloud_btn = button(
-                    row![
-                        text("☁️").size(12),
-                        bold_text(" Cloud (OpenAI-compatible)")
-                            .size(11)
-                            .color(if is_cloud {
-                                theme::TEXT_SLATE_50
-                            } else {
-                                theme::TEXT_SLATE_400
-                            }),
-                    ]
-                    .align_y(Alignment::Center),
-                )
+                let cloud_btn = button(icon_label(
+                    Icon::Cloud,
+                    "Cloud",
+                    11,
+                    if is_cloud {
+                        theme::TEXT_SLATE_50
+                    } else {
+                        theme::TEXT_SLATE_400
+                    },
+                ))
                 .on_press(Message::SelectTtsProvider(
                     crate::tts_manager::TtsProvider::Cloud,
                 ))
@@ -1257,7 +1066,7 @@ impl MyApp {
                 })
                 .style(move |_, status| button::Style {
                     background: Some(iced::Background::Color(if is_cloud {
-                        theme::ACCENT_INDIGO_600
+                        theme::ACCENT_INDIGO_MUTED
                     } else if status == button::Status::Hovered {
                         theme::BG_SLATE_700
                     } else {

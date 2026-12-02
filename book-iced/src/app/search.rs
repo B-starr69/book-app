@@ -1,9 +1,11 @@
-use iced::widget::{Image, button, column, container, row, scrollable, text, text_input};
+use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 
 use book_core::models::Capability;
 
-use crate::helpers::{bold_text, space_fill_x, space_y};
+use crate::book_render::cover_image;
+use crate::helpers::{bold_text, empty_state, space_fill_x, space_y};
+use crate::icons::{Icon, icon, icon_label};
 use crate::theme;
 
 use super::{Message, MyApp};
@@ -68,35 +70,26 @@ impl MyApp {
             .count();
 
         let title_row = row![
-            bold_text("Global Search")
-                .size(if is_mobile { 20 } else { 24 })
+            bold_text("Search")
+                .size(if is_mobile { 20 } else { 26 })
                 .color(theme::TEXT_SLATE_50),
-            space_fill_x(),
             container(
                 text(format!(
                     "{} source{}",
                     searchable_count,
                     if searchable_count == 1 { "" } else { "s" }
                 ))
-                .size(11)
-                .color(theme::TEXT_SLATE_400)
+                .size(12)
+                .color(theme::ACCENT_INDIGO_400)
             )
-            .padding(iced::Padding {
-                top: 3.0,
-                right: 8.0,
-                bottom: 3.0,
-                left: 8.0
-            })
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::BG_SLATE_800)),
-                border: iced::Border {
-                    color: theme::BORDER_SLATE_700,
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                ..Default::default()
-            })
+            .padding([3, 10])
+            .style(theme::pill(
+                theme::ACCENT_INDIGO_MUTED,
+                iced::Color::TRANSPARENT
+            )),
+            space_fill_x(),
         ]
+        .spacing(12)
         .align_y(Alignment::Center)
         .width(Length::Fill);
 
@@ -122,55 +115,24 @@ impl MyApp {
         };
 
         let results_content: Element<'_, Message> = if self.is_searching {
-            container(
-                column![
-                    text("🔍").size(32),
-                    space_y(8.0),
-                    text(format!("Searching across {searchable_count} sources..."))
-                        .size(15)
-                        .color(theme::TEXT_SLATE_400),
-                ]
-                .align_x(Alignment::Center),
+            empty_state(
+                Icon::Loader,
+                theme::ACCENT_INDIGO_400,
+                "Searching…",
+                format!("Looking through {searchable_count} sources."),
             )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
         } else if let Some(err) = &self.search_error {
-            container(
-                column![
-                    bold_text("Search failed").size(17).color(theme::ERROR_RED),
-                    space_y(8.0),
-                    text(err).size(13).color(theme::TEXT_SLATE_300),
-                ]
-                .align_x(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
+            empty_state(Icon::Close, theme::ERROR_RED, "Search failed", err.as_str())
         } else if let Some(results) = &self.search_results {
             self.render_search_results_list(results, is_mobile, true, None)
         } else {
-            container(
-                column![
-                    text("🔍").size(40),
-                    space_y(10.0),
-                    bold_text("Search all sources").size(17).color(theme::TEXT_SLATE_50),
-                    space_y(4.0),
-                    text("Runs across every installed source that supports search. Use Discover to search one source.")
-                        .size(13)
-                        .color(theme::TEXT_SLATE_400),
-                ]
-                .align_x(Alignment::Center)
+            empty_state(
+                Icon::Search,
+                theme::ACCENT_INDIGO_400,
+                "Search all sources",
+                "Runs across every installed source that supports search. \
+                 Use Discover to search one source.",
             )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
         };
 
         column![
@@ -194,25 +156,12 @@ impl MyApp {
         footer: Option<Element<'a, Message>>,
     ) -> Element<'a, Message> {
         if results.is_empty() {
-            return container(
-                column![
-                    text("❓").size(32),
-                    space_y(8.0),
-                    bold_text("No novels found")
-                        .size(16)
-                        .color(theme::TEXT_SLATE_50),
-                    space_y(4.0),
-                    text("Try a different keyword or filters.")
-                        .size(13)
-                        .color(theme::TEXT_SLATE_400),
-                ]
-                .align_x(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into();
+            return empty_state(
+                Icon::Help,
+                theme::TEXT_SLATE_400,
+                "No novels found",
+                "Try a different keyword or filters.",
+            );
         }
 
         let count_header = row![
@@ -221,14 +170,14 @@ impl MyApp {
                 results.len(),
                 if results.len() == 1 { "" } else { "s" }
             ))
-                .size(14)
-                .color(theme::TEXT_SLATE_300),
+            .size(14)
+            .color(theme::TEXT_SLATE_300),
         ];
 
         let (cover_w, cover_h) = if is_mobile {
-            (55.0, 75.0)
+            (54.0, 78.0)
         } else {
-            (65.0, 90.0)
+            (64.0, 92.0)
         };
 
         let mut results_col =
@@ -241,62 +190,13 @@ impl MyApp {
                 result.title.clone()
             };
 
-            let cover: Element<'_, Message> = if let Some(path) =
-                book_core::storage::get_cover_path(&result.source_id, &result.id, &result.cover_url)
-            {
-                if path.exists() {
-                    Image::new(iced::widget::image::Handle::from_path(path))
-                        .width(cover_w)
-                        .height(cover_h)
-                        .content_fit(iced::ContentFit::Cover)
-                        .into()
-                } else {
-                    container(text("📖").size(22))
-                        .width(Length::Fixed(cover_w))
-                        .height(Length::Fixed(cover_h))
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center)
-                        .style(|_| container::Style {
-                            background: Some(iced::Background::Color(theme::BG_SLATE_800)),
-                            border: iced::Border {
-                                color: theme::BORDER_SLATE_700,
-                                width: 1.0,
-                                radius: 6.0.into(),
-                            },
-                            ..Default::default()
-                        })
-                        .into()
-                }
-            } else {
-                container(text("📖").size(22))
-                    .width(Length::Fixed(cover_w))
-                    .height(Length::Fixed(cover_h))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .style(|_| container::Style {
-                        background: Some(iced::Background::Color(theme::BG_SLATE_800)),
-                        border: iced::Border {
-                            color: theme::BORDER_SLATE_700,
-                            width: 1.0,
-                            radius: 6.0.into(),
-                        },
-                        ..Default::default()
-                    })
-                    .into()
-            };
-
-            let cover_container = container(cover).style(|_| container::Style {
-                border: iced::Border {
-                    radius: 6.0.into(),
-                    ..Default::default()
-                },
-                shadow: iced::Shadow {
-                    color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.25),
-                    offset: iced::Vector::new(0.0, 2.0),
-                    blur_radius: 6.0,
-                },
-                ..Default::default()
-            });
+            let cover_container = cover_image(
+                &result.source_id,
+                &result.id,
+                &result.cover_url,
+                cover_w,
+                cover_h,
+            );
 
             let mut meta_items: Vec<Element<'_, Message>> = Vec::new();
             if show_source && !result.source_name.is_empty() {
@@ -306,20 +206,11 @@ impl MyApp {
                             .size(10)
                             .color(theme::ACCENT_INDIGO_400),
                     )
-                    .padding(iced::Padding {
-                        top: 2.0,
-                        right: 6.0,
-                        bottom: 2.0,
-                        left: 6.0,
-                    })
-                    .style(|_| container::Style {
-                        background: Some(iced::Background::Color(theme::ACCENT_INDIGO_MUTED)),
-                        border: iced::Border {
-                            radius: 4.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    })
+                    .padding([2, 8])
+                    .style(theme::pill(
+                        theme::ACCENT_INDIGO_MUTED,
+                        iced::Color::TRANSPARENT,
+                    ))
                     .into(),
                 );
             }
@@ -340,10 +231,15 @@ impl MyApp {
             }
             if let Some(rating) = result.rating.filter(|r| *r > 0.0) {
                 meta_items.push(
-                    text(format!("★ {rating:.1}"))
-                        .size(11)
-                        .color(theme::STAR_AMBER)
-                        .into(),
+                    row![
+                        icon(Icon::Star, 11.0, theme::STAR_AMBER),
+                        text(format!("{rating:.1}"))
+                            .size(11)
+                            .color(theme::STAR_AMBER),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .into(),
                 );
             }
             if let Some(status) = result.status.as_deref().filter(|s| !s.is_empty()) {
@@ -383,9 +279,9 @@ impl MyApp {
             let card_content = row![
                 cover_container,
                 book_info,
-                text("→").size(16).color(theme::ACCENT_INDIGO_400),
+                icon(Icon::ChevronRight, 18.0, theme::TEXT_SLATE_500),
             ]
-            .spacing(14)
+            .spacing(16)
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
@@ -396,21 +292,7 @@ impl MyApp {
                 ))
                 .padding(12)
                 .width(Length::Fill)
-                .style(|_, status| button::Style {
-                    background: Some(iced::Background::Color(
-                        if status == button::Status::Hovered {
-                            theme::BG_SLATE_750
-                        } else {
-                            theme::BG_SLATE_850
-                        },
-                    )),
-                    border: iced::Border {
-                        color: theme::BORDER_SLATE_800,
-                        width: 1.0,
-                        radius: 10.0.into(),
-                    },
-                    ..Default::default()
-                });
+                .style(theme::card_button);
 
             results_col = results_col.push(result_btn);
         }
@@ -436,7 +318,8 @@ impl MyApp {
         text_input(placeholder, value)
             .on_input(on_input)
             .on_submit(on_submit)
-            .padding(12)
+            .padding([12, 14])
+            .size(15)
             .style(|_, status| text_input::Style {
                 background: iced::Background::Color(theme::BG_SLATE_850),
                 border: iced::Border {
@@ -459,37 +342,10 @@ impl MyApp {
         label: &str,
         on_press: Message,
     ) -> iced::widget::Button<'_, Message> {
-        button(
-            row![
-                text("🔍").size(14),
-                bold_text(format!(" {label}"))
-                    .size(13)
-                    .color(theme::TEXT_SLATE_50),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .on_press(on_press)
-        .padding(iced::Padding {
-            top: 12.0,
-            right: 18.0,
-            bottom: 12.0,
-            left: 18.0,
-        })
-        .style(|_, status| button::Style {
-            background: Some(iced::Background::Color(
-                if status == button::Status::Hovered {
-                    theme::ACCENT_INDIGO_600
-                } else {
-                    theme::ACCENT_INDIGO_500
-                },
-            )),
-            border: iced::Border {
-                radius: 8.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
+        button(icon_label(Icon::Search, label, 13, theme::TEXT_SLATE_50))
+            .on_press(on_press)
+            .padding([12, 18])
+            .style(theme::primary_button)
     }
 
     pub(super) fn cover_download_tasks(results: &[book_core::SearchResult]) -> Vec<Task<Message>> {

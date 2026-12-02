@@ -1,11 +1,12 @@
-use iced::widget::{Image, button, column, container, row, scrollable, text};
+use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length, Task};
 use std::sync::Arc;
 
 use book_core::models::{Book, Capability};
 
-use crate::book_render::RenderIcedBook;
-use crate::helpers::{bold_text, space_fill_x, space_y};
+use crate::book_render::{RenderIcedBook, card_title, cover_image};
+use crate::helpers::{bold_text, empty_state, space_fill_x, space_y};
+use crate::icons::{Icon, icon, icon_label};
 use crate::theme;
 
 use super::{Message, MyApp, same_book};
@@ -19,44 +20,15 @@ const DISCOVER_BACKOFF_MAX_MS: u64 = 60_000;
 /// Card for a home entry the source described itself (title, cover), before its
 /// full page has been fetched. Opening it loads the details like a search result.
 fn home_item_card(item: &book_core::SearchResult, is_mobile: bool) -> Element<'_, Message> {
-    let (card_w, cover_h) = if is_mobile { (125.0, 165.0) } else { (140.0, 190.0) };
-    let cover_path = book_core::storage::get_cover_path(&item.source_id, &item.id, &item.cover_url)
-        .filter(|path| path.exists());
-    let cover: Element<'_, Message> = match cover_path {
-        Some(path) => Image::new(iced::widget::image::Handle::from_path(path))
-            .width(card_w)
-            .height(cover_h)
-            .content_fit(iced::ContentFit::Cover)
-            .into(),
-        None => container(text("📖").size(36))
-            .width(Length::Fixed(card_w))
-            .height(Length::Fixed(cover_h))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::BG_SLATE_800)),
-                border: iced::Border {
-                    color: theme::BORDER_SLATE_700,
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..Default::default()
-            })
-            .into(),
+    let (card_w, cover_h) = if is_mobile {
+        (125.0, 178.0)
+    } else {
+        (140.0, 200.0)
     };
     let mut info = column![
-        container(cover).style(|_| container::Style {
-            border: iced::Border {
-                radius: 8.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }),
+        cover_image(&item.source_id, &item.id, &item.cover_url, card_w, cover_h),
         space_y(4.0),
-        bold_text(&item.title)
-            .size(if is_mobile { 13 } else { 14 })
-            .color(theme::TEXT_SLATE_50)
-            .width(Length::Fixed(card_w)),
+        card_title(&item.title, card_w, is_mobile),
     ]
     .spacing(3)
     .padding(6)
@@ -69,20 +41,12 @@ fn home_item_card(item: &book_core::SearchResult, is_mobile: bool) -> Element<'_
         );
     }
     button(info)
-        .on_press(Message::LoadBookDetails(item.source_id.clone(), item.id.clone()))
-        .style(|_, status| button::Style {
-            background: Some(iced::Background::Color(if status == button::Status::Hovered {
-                theme::BG_SLATE_750
-            } else {
-                theme::BG_SLATE_850
-            })),
-            border: iced::Border {
-                color: theme::BORDER_SLATE_800,
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..Default::default()
-        })
+        .on_press(Message::LoadBookDetails(
+            item.source_id.clone(),
+            item.id.clone(),
+        ))
+        .padding(0)
+        .style(theme::ghost_button)
         .into()
 }
 
@@ -301,39 +265,14 @@ impl MyApp {
 
     pub(super) fn render_discover(&self, is_mobile: bool) -> Element<'_, Message> {
         let title_row = row![
-            bold_text("Discover Novels")
-                .size(if is_mobile { 20 } else { 24 })
+            bold_text("Discover")
+                .size(if is_mobile { 20 } else { 26 })
                 .color(theme::TEXT_SLATE_50),
             space_fill_x(),
-            button(
-                row![
-                    text("🔄").size(13),
-                    bold_text(" Refresh").size(12).color(theme::TEXT_SLATE_50),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-            )
-            .on_press(Message::LoadDiscoverData)
-            .style(|_, status| button::Style {
-                background: Some(iced::Background::Color(
-                    if status == button::Status::Hovered {
-                        theme::ACCENT_INDIGO_600
-                    } else {
-                        theme::ACCENT_INDIGO_500
-                    }
-                )),
-                border: iced::Border {
-                    radius: 6.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .padding(iced::Padding {
-                top: 7.0,
-                right: 12.0,
-                bottom: 7.0,
-                left: 12.0
-            })
+            button(icon(Icon::Refresh, 15.0, theme::TEXT_SLATE_300))
+                .on_press(Message::LoadDiscoverData)
+                .padding(8)
+                .style(theme::secondary_button),
         ]
         .align_y(Alignment::Center)
         .width(Length::Fill);
@@ -353,36 +292,32 @@ impl MyApp {
                             theme::TEXT_SLATE_300
                         });
 
-                    button(container(label).padding(iced::Padding {
-                        top: 4.0,
-                        right: 10.0,
-                        bottom: 4.0,
-                        left: 10.0,
-                    }))
-                    .on_press(Message::SourceSelected(source.source.id.clone()))
-                    .style(move |_, status| {
-                        let bg_color = if is_selected {
-                            theme::ACCENT_INDIGO_600
-                        } else if status == button::Status::Hovered {
-                            theme::BG_SLATE_750
-                        } else {
-                            theme::BG_SLATE_850
-                        };
-                        button::Style {
-                            background: Some(iced::Background::Color(bg_color)),
-                            border: iced::Border {
-                                color: if is_selected {
-                                    theme::ACCENT_INDIGO_500
-                                } else {
-                                    theme::BORDER_SLATE_700
+                    button(label)
+                        .padding([6, 14])
+                        .on_press(Message::SourceSelected(source.source.id.clone()))
+                        .style(move |_, status| {
+                            let bg_color = if is_selected {
+                                theme::ACCENT_INDIGO_MUTED
+                            } else if status == button::Status::Hovered {
+                                theme::BG_SLATE_800
+                            } else {
+                                iced::Color::TRANSPARENT
+                            };
+                            button::Style {
+                                background: Some(iced::Background::Color(bg_color)),
+                                border: iced::Border {
+                                    color: if is_selected {
+                                        theme::ACCENT_INDIGO_500
+                                    } else {
+                                        theme::BORDER_SLATE_700
+                                    },
+                                    width: 1.0,
+                                    radius: 999.0.into(),
                                 },
-                                width: 1.0,
-                                radius: 20.0.into(),
-                            },
-                            ..Default::default()
-                        }
-                    })
-                    .into()
+                                ..Default::default()
+                            }
+                        })
+                        .into()
                 }))
             .spacing(8)
             .align_y(Alignment::Center);
@@ -391,8 +326,7 @@ impl MyApp {
             scrollable::Direction::Horizontal(iced::widget::scrollable::Scrollbar::default());
         let source_selector = column![
             row![
-                text("Source:").size(13).color(theme::TEXT_SLATE_400),
-                space_y(0.0),
+                text("Source").size(13).color(theme::TEXT_SLATE_500),
                 scrollable(source_buttons).direction(horiz_direction),
             ]
             .spacing(8)
@@ -422,30 +356,16 @@ impl MyApp {
             .selected_source()
             .is_some_and(|s| s.config.supports(Capability::Browse));
         let browse_btn: Option<Element<'_, Message>> = can_browse.then(|| {
-            button(bold_text("Browse").size(12).color(theme::TEXT_SLATE_50))
-                .on_press(Message::OpenBrowse)
-                .padding(iced::Padding {
-                    top: 12.0,
-                    right: 14.0,
-                    bottom: 12.0,
-                    left: 14.0,
-                })
-                .style(|_, status| button::Style {
-                    background: Some(iced::Background::Color(
-                        if status == button::Status::Hovered {
-                            theme::BG_SLATE_750
-                        } else {
-                            theme::BG_SLATE_800
-                        },
-                    )),
-                    border: iced::Border {
-                        color: theme::ACCENT_INDIGO_500,
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                })
-                .into()
+            button(icon_label(
+                Icon::Compass,
+                "Browse",
+                13,
+                theme::TEXT_SLATE_50,
+            ))
+            .on_press(Message::OpenBrowse)
+            .padding([12, 16])
+            .style(theme::secondary_button)
+            .into()
         });
 
         let clear_btn: Option<Element<'_, Message>> = if self.discover_listing.is_some()
@@ -453,29 +373,10 @@ impl MyApp {
             || !self.discover_keyword.is_empty()
         {
             Some(
-                button(bold_text("Clear").size(12).color(theme::TEXT_SLATE_300))
+                button(icon_label(Icon::Close, "Clear", 13, theme::TEXT_SLATE_300))
                     .on_press(Message::ClearDiscoverSearch)
-                    .padding(iced::Padding {
-                        top: 12.0,
-                        right: 14.0,
-                        bottom: 12.0,
-                        left: 14.0,
-                    })
-                    .style(|_, status| button::Style {
-                        background: Some(iced::Background::Color(
-                            if status == button::Status::Hovered {
-                                theme::BG_SLATE_750
-                            } else {
-                                theme::BG_SLATE_850
-                            },
-                        )),
-                        border: iced::Border {
-                            color: theme::BORDER_SLATE_700,
-                            width: 1.0,
-                            radius: 8.0.into(),
-                        },
-                        ..Default::default()
-                    })
+                    .padding([12, 16])
+                    .style(theme::ghost_button)
                     .into(),
             )
         } else {
@@ -508,173 +409,130 @@ impl MyApp {
         } else if let Some(listing) = &self.discover_listing {
             self.render_listing(listing, is_mobile)
         } else if self.is_loading_discover {
-            container(
-                column![
-                    text("⏳").size(32),
-                    space_y(8.0),
-                    text("Loading discover content...")
-                        .size(15)
-                        .color(theme::TEXT_SLATE_400),
-                ]
-                .align_x(Alignment::Center),
+            empty_state(
+                Icon::Loader,
+                theme::ACCENT_INDIGO_400,
+                "Loading…",
+                format!("Fetching what's new on {selected_source_name}."),
             )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
         } else if let Some(err) = &self.discover_error {
-            container(
-                column![
-                    bold_text("Failed to load discover content")
-                        .size(17)
-                        .color(theme::ERROR_RED),
-                    space_y(8.0),
-                    text(err).size(13).color(theme::TEXT_SLATE_300),
-                ]
-                .align_x(Alignment::Center),
+            empty_state(
+                Icon::Close,
+                theme::ERROR_RED,
+                format!("Couldn't load {selected_source_name}"),
+                err.as_str(),
             )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
         } else if self.discover_sections.is_empty() {
-            container(
-                column![
-                    bold_text("No discover data found")
-                        .size(18)
-                        .color(theme::TEXT_SLATE_300),
-                    space_y(8.0),
-                    text("Check your internet connection or verify the active source.")
-                        .size(13)
-                        .color(theme::TEXT_SLATE_400),
-                ]
-                .align_x(Alignment::Center),
+            empty_state(
+                Icon::Compass,
+                theme::TEXT_SLATE_400,
+                "Nothing to show yet",
+                "This source has no home page. Search it, browse it, or pick another source.",
             )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
         } else {
             let source_id = self.selected_source().map(|s| s.source.id.as_str());
             let can_browse_sections = self
                 .selected_source()
                 .is_some_and(|s| s.config.supports(Capability::Browse));
-            let sections_col = column(self.discover_sections.iter().map(|section| {
-                let books_row = row(section.books.iter().map(|item| {
-                    let book_name = &item.id;
-                    let book = self
-                        .books
-                        .iter()
-                        .find(|f| f.id() == book_name && Some(f.source_id()) == source_id);
-                    if book.is_none() && !item.title.trim().is_empty() {
-                        return home_item_card(item, is_mobile);
-                    }
-                    match book {
-                        Some(book) => {
-                            let card_content = match book {
-                                Book::Novel(novel) => novel.render_card(is_mobile),
-                                Book::WebNovel(wn) => wn.render_card(is_mobile),
-                            };
-                            button(card_content)
-                                .on_press(Message::ViewBook(Some(book.clone())))
-                                .style(|_, status| button::Style {
-                                    background: Some(iced::Background::Color(
-                                        if status == button::Status::Hovered {
-                                            theme::BG_SLATE_750
-                                        } else {
-                                            theme::BG_SLATE_850
-                                        },
-                                    )),
-                                    border: iced::Border {
-                                        color: theme::BORDER_SLATE_800,
-                                        width: 1.0,
-                                        radius: 10.0.into(),
-                                    },
-                                    ..Default::default()
-                                })
-                                .into()
+            let sections_col =
+                column(self.discover_sections.iter().map(|section| {
+                    let books_row = row(section.books.iter().map(|item| {
+                        let book_name = &item.id;
+                        let book = self
+                            .books
+                            .iter()
+                            .find(|f| f.id() == book_name && Some(f.source_id()) == source_id);
+                        if book.is_none() && !item.title.trim().is_empty() {
+                            return home_item_card(item, is_mobile);
                         }
-                        None => container(
-                            column![
-                                container(text("📖").size(24))
-                                    .width(Length::Fixed(40.0))
-                                    .height(Length::Fixed(40.0))
-                                    .align_x(Alignment::Center)
-                                    .align_y(Alignment::Center)
-                                    .style(|_| container::Style {
-                                        background: Some(iced::Background::Color(
-                                            theme::BG_SLATE_800
-                                        )),
-                                        border: iced::Border {
-                                            radius: 6.0.into(),
+                        match book {
+                            Some(book) => {
+                                let card_content = match book {
+                                    Book::Novel(novel) => novel.render_card(is_mobile),
+                                    Book::WebNovel(wn) => wn.render_card(is_mobile),
+                                };
+                                button(card_content)
+                                    .on_press(Message::ViewBook(Some(book.clone())))
+                                    .padding(0)
+                                    .style(theme::ghost_button)
+                                    .into()
+                            }
+                            None => container(
+                                column![
+                                    container(icon(Icon::BookOpen, 22.0, theme::TEXT_SLATE_500))
+                                        .width(Length::Fixed(40.0))
+                                        .height(Length::Fixed(40.0))
+                                        .align_x(Alignment::Center)
+                                        .align_y(Alignment::Center)
+                                        .style(|_| container::Style {
+                                            background: Some(iced::Background::Color(
+                                                theme::BG_SLATE_800
+                                            )),
+                                            border: iced::Border {
+                                                radius: 6.0.into(),
+                                                ..Default::default()
+                                            },
                                             ..Default::default()
-                                        },
-                                        ..Default::default()
-                                    }),
-                                space_y(5.0),
-                                text(book_name)
-                                    .size(12)
-                                    .color(theme::TEXT_SLATE_300)
-                                    .width(Length::Fixed(120.0)),
-                            ]
-                            .align_x(Alignment::Center),
-                        )
-                        .padding(10)
-                        .width(Length::Fixed(130.0))
-                        .style(|_| container::Style {
-                            background: Some(iced::Background::Color(theme::BG_SLATE_850)),
-                            border: iced::Border {
-                                color: theme::BORDER_SLATE_800,
-                                width: 1.0,
-                                radius: 8.0.into(),
-                            },
-                            ..Default::default()
-                        })
-                        .into(),
-                    }
-                }))
-                .spacing(10);
+                                        }),
+                                    space_y(5.0),
+                                    text(book_name)
+                                        .size(12)
+                                        .color(theme::TEXT_SLATE_300)
+                                        .width(Length::Fixed(120.0)),
+                                ]
+                                .align_x(Alignment::Center),
+                            )
+                            .padding(10)
+                            .width(Length::Fixed(130.0))
+                            .style(|_| container::Style {
+                                background: Some(iced::Background::Color(theme::BG_SLATE_850)),
+                                border: iced::Border {
+                                    color: theme::BORDER_SLATE_800,
+                                    width: 1.0,
+                                    radius: 8.0.into(),
+                                },
+                                ..Default::default()
+                            })
+                            .into(),
+                        }
+                    }))
+                    .spacing(10);
 
-                let h_dir = scrollable::Direction::Horizontal(
-                    iced::widget::scrollable::Scrollbar::default(),
-                );
-                let horizontal_scroll = scrollable(books_row).direction(h_dir);
+                    let h_dir = scrollable::Direction::Horizontal(
+                        iced::widget::scrollable::Scrollbar::new()
+                            .width(6)
+                            .scroller_width(6),
+                    );
+                    let horizontal_scroll = scrollable(books_row).direction(h_dir).spacing(10);
 
-                column![
-                    row![
-                        bold_text(&section.title)
-                            .size(17)
-                            .color(theme::TEXT_SLATE_50),
-                        space_fill_x(),
-                        text(format!("{} items", section.books.len()))
-                            .size(12)
-                            .color(theme::TEXT_SLATE_400),
-                    ]
-                    .push(
-                        section
-                            .browse
-                            .clone()
-                            .filter(|_| can_browse_sections)
-                            .map(|filters| {
+                    column![
+                        row![
+                            bold_text(&section.title)
+                                .size(18)
+                                .color(theme::TEXT_SLATE_50),
+                            space_fill_x(),
+                            text(format!("{} items", section.books.len()))
+                                .size(12)
+                                .color(theme::TEXT_SLATE_400),
+                        ]
+                        .push(section.browse.clone().filter(|_| can_browse_sections).map(
+                            |filters| {
                                 super::listing::secondary_button(
                                     "See more",
                                     Message::BrowseSection(filters),
                                 )
-                            }),
-                    )
-                    .spacing(10)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
-                    space_y(8.0),
-                    horizontal_scroll,
-                    space_y(16.0),
-                ]
-                .into()
-            }))
-            .spacing(6);
+                            }
+                        ),)
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                        space_y(8.0),
+                        horizontal_scroll,
+                        space_y(16.0),
+                    ]
+                    .into()
+                }))
+                .spacing(6);
 
             scrollable(sections_col).into()
         };

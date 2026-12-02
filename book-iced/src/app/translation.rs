@@ -22,6 +22,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::helpers::{bold_text, space_fill_x};
 use crate::html_parser::ReaderBlock;
+use crate::icons::{Icon, icon, icon_label};
 use crate::theme;
 
 use super::ai::{AiBackend, AiMessage, Engine, StoryContext, generate_text};
@@ -1107,33 +1108,42 @@ impl MyApp {
         let label = match &self.translation.job {
             Some(_) => {
                 let (done, total) = self.translation_progress();
-                format!("🌐 {done}/{total}")
+                format!("{done}/{total}")
             }
-            None => "🌐 Translate".to_string(),
+            None => "Translate".to_string(),
         };
-        button(bold_text(label).size(12).color(theme::TEXT_SLATE_50))
-            .on_press(Message::Translation(TranslationMessage::TogglePanel))
-            .padding([8, 12])
-            .style(move |_, status| button::Style {
-                background: Some(iced::Background::Color(if active {
-                    theme::ACCENT_INDIGO_600
-                } else if open || status == button::Status::Hovered {
-                    theme::BG_SLATE_700
+        button(icon_label(
+            Icon::Globe,
+            label,
+            12,
+            if active {
+                theme::ACCENT_INDIGO_400
+            } else {
+                theme::TEXT_SLATE_50
+            },
+        ))
+        .on_press(Message::Translation(TranslationMessage::TogglePanel))
+        .padding([8, 12])
+        .style(move |_, status| button::Style {
+            background: Some(iced::Background::Color(if active {
+                theme::ACCENT_INDIGO_MUTED
+            } else if open || status == button::Status::Hovered {
+                theme::BG_SLATE_700
+            } else {
+                theme::BG_SLATE_800
+            })),
+            border: iced::Border {
+                color: if open || active {
+                    theme::ACCENT_INDIGO_500
                 } else {
-                    theme::BG_SLATE_800
-                })),
-                border: iced::Border {
-                    color: if open || active {
-                        theme::ACCENT_INDIGO_500
-                    } else {
-                        theme::BORDER_SLATE_700
-                    },
-                    width: 1.0,
-                    radius: 8.0.into(),
+                    theme::BORDER_SLATE_700
                 },
-                ..Default::default()
-            })
-            .into()
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
     }
 
     /// (translated, translatable) blocks of the open chapter.
@@ -1157,15 +1167,17 @@ impl MyApp {
     pub(super) fn render_translation_overlay(&self, is_mobile: bool) -> Element<'_, Message> {
         let state = &self.translation;
         let header = row![
-            bold_text("🌐 Translation")
+            icon(Icon::Globe, 17.0, theme::ACCENT_INDIGO_400),
+            bold_text("Translation")
                 .size(14)
                 .color(theme::TEXT_SLATE_50),
             space_fill_x(),
-            button(bold_text("✕").size(13).color(theme::TEXT_SLATE_400))
+            button(icon(Icon::Close, 15.0, theme::TEXT_SLATE_400))
                 .on_press(Message::Translation(TranslationMessage::ClosePanel))
-                .padding([4, 8])
-                .style(|_, _| button::Style::default()),
+                .padding(6)
+                .style(theme::ghost_button),
         ]
+        .spacing(8)
         .align_y(Alignment::Center);
 
         let languages: Vec<TargetLanguage> = LANGUAGES
@@ -1262,9 +1274,14 @@ impl MyApp {
                     .into()
                 }
                 Some(engine) if total > 0 && done >= total => row![
-                    text(format!("✓ Translated ({})", engine_label(&engine)))
-                        .size(12)
-                        .color(theme::TEXT_SLATE_400),
+                    row![
+                        icon(Icon::Check, 13.0, theme::SUCCESS_GREEN),
+                        text(format!("Translated ({})", engine_label(&engine)))
+                            .size(12)
+                            .color(theme::TEXT_SLATE_400),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
                     space_fill_x(),
                     secondary_button("Translate again", retranslate),
                 ]
@@ -1448,9 +1465,14 @@ impl MyApp {
                 .color(theme::TEXT_SLATE_400)
                 .into(),
             None if nllb::is_downloaded(model) => row![
-                text(format!("✓ Downloaded ({size})"))
-                    .size(12)
-                    .color(theme::TEXT_SLATE_400),
+                row![
+                    icon(Icon::Check, 13.0, theme::SUCCESS_GREEN),
+                    text(format!("Downloaded ({size})"))
+                        .size(12)
+                        .color(theme::TEXT_SLATE_400),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
                 space_fill_x(),
                 secondary_button(
                     "Delete",

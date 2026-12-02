@@ -3,10 +3,104 @@ use iced::{Alignment, Element, Length, Task};
 
 use book_core::importer;
 
-use crate::helpers::{bold_text, space_fill_x, space_y};
+use crate::helpers::{bold_text, space_y};
+use crate::icons::{Icon, icon, icon_label};
 use crate::theme;
 
 use super::{Message, MyApp};
+
+/// The pages of the Settings tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    Sources,
+    ReadAloud,
+    Assistant,
+    Storage,
+}
+
+impl SettingsSection {
+    const ALL: [SettingsSection; 4] = [
+        SettingsSection::Sources,
+        SettingsSection::ReadAloud,
+        SettingsSection::Assistant,
+        SettingsSection::Storage,
+    ];
+
+    fn label(self) -> (Icon, &'static str) {
+        match self {
+            SettingsSection::Sources => (Icon::Library, "Library & sources"),
+            SettingsSection::ReadAloud => (Icon::Headphones, "Read aloud"),
+            SettingsSection::Assistant => (Icon::Sparkles, "Reading assistant"),
+            SettingsSection::Storage => (Icon::Package, "Storage"),
+        }
+    }
+}
+
+/// A settings card: a titled panel.
+fn settings_card<'a>(
+    title: &'a str,
+    description: &'a str,
+    body: impl Into<Element<'a, Message>>,
+    is_mobile: bool,
+) -> Element<'a, Message> {
+    container(
+        column![
+            bold_text(title).size(17).color(theme::TEXT_SLATE_50),
+            text(description).size(13).color(theme::TEXT_SLATE_400),
+            space_y(8.0),
+            body.into(),
+        ]
+        .spacing(4),
+    )
+    .padding(if is_mobile { 14 } else { 20 })
+    .width(Length::Fill)
+    .style(theme::card)
+    .into()
+}
+
+/// A tinted note under a form: green when something worked, red when it didn't.
+fn status_note<'a>(message: &'a str, ok: bool) -> Element<'a, Message> {
+    let (which, color, background) = if ok {
+        (
+            Icon::Check,
+            theme::SUCCESS_GREEN,
+            theme::SUCCESS_GREEN_MUTED,
+        )
+    } else {
+        (
+            Icon::Close,
+            theme::ERROR_RED,
+            iced::Color {
+                a: 0.15,
+                ..theme::ERROR_RED
+            },
+        )
+    };
+    container(
+        row![
+            icon(which, 15.0, color),
+            text(message)
+                .size(13)
+                .color(theme::TEXT_SLATE_200)
+                .width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .padding([10, 12])
+    .width(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(iced::Background::Color(background)),
+        border: iced::Border {
+            color,
+            width: 1.0,
+            radius: theme::RADIUS.into(),
+        },
+        ..Default::default()
+    })
+    .into()
+}
 
 pub(super) const SETTING_FONT_SIZE: &str = "reader_font_size";
 
@@ -123,7 +217,12 @@ impl MyApp {
             Message::SourcesLoaded(sources) => {
                 self.sources = sources;
                 if self.selected_source_id.is_none() {
-                    self.selected_source_id = self.sources.first().map(|s| s.source.id.clone());
+                    self.selected_source_id = self
+                        .sources
+                        .iter()
+                        .find(|s| s.source.id != "local")
+                        .or(self.sources.first())
+                        .map(|s| s.source.id.clone());
                 }
                 Task::none()
             }
@@ -135,7 +234,7 @@ impl MyApp {
         let url_input = text_input("https://github.com/owner/repo", &self.github_url)
             .on_input(Message::GithubUrlChanged)
             .on_submit(Message::ImportSources)
-            .padding(12)
+            .padding([12, 14])
             .style(|_, status| text_input::Style {
                 background: iced::Background::Color(theme::BG_SLATE_850),
                 border: iced::Border {
@@ -153,85 +252,27 @@ impl MyApp {
                 icon: theme::TEXT_SLATE_400,
             });
 
-        let import_button = if self.is_importing {
-            button(text("Importing...").color(theme::TEXT_SLATE_400))
-                .padding(12)
-                .style(|_theme: &iced::Theme, _status| button::Style {
-                    background: Some(iced::Background::Color(theme::BG_SLATE_700)),
-                    border: iced::Border {
-                        radius: 8.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                })
-        } else {
-            let is_disabled = self.github_url.trim().is_empty();
-            let mut btn = button(
-                bold_text("📥 Import Sources")
-                    .size(13)
-                    .color(theme::TEXT_SLATE_50),
-            )
-            .padding(12);
-
-            if !is_disabled {
-                btn = btn
-                    .on_press(Message::ImportSources)
-                    .style(|_, status| button::Style {
-                        background: Some(iced::Background::Color(
-                            if status == button::Status::Hovered {
-                                theme::ACCENT_INDIGO_600
-                            } else {
-                                theme::ACCENT_INDIGO_500
-                            },
-                        )),
-                        border: iced::Border {
-                            radius: 8.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    });
+        let import_button = button(icon_label(
+            Icon::Download,
+            if self.is_importing {
+                "Importing…"
             } else {
-                btn = btn.style(|_theme: &iced::Theme, _status| button::Style {
-                    background: Some(iced::Background::Color(theme::BG_SLATE_800)),
-                    border: iced::Border {
-                        color: theme::BORDER_SLATE_700,
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                });
-            }
-            btn
-        };
+                "Import sources"
+            },
+            13,
+            theme::TEXT_SLATE_50,
+        ))
+        .on_press_maybe(
+            (!self.is_importing && !self.github_url.trim().is_empty())
+                .then_some(Message::ImportSources),
+        )
+        .padding([12, 18])
+        .style(theme::primary_button);
 
-        let status_box: Element<'_, Message> = match &self.import_status {
-            Some(Ok(success_msg)) => {
-                container(text(success_msg).size(13).color(theme::TEXT_SLATE_50))
-                    .padding(12)
-                    .width(Length::Fill)
-                    .style(|_| container::Style {
-                        background: Some(iced::Background::Color(theme::SUCCESS_GREEN)),
-                        border: iced::Border {
-                            radius: 8.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    })
-                    .into()
-            }
-            Some(Err(err_msg)) => container(text(err_msg).size(13).color(theme::TEXT_SLATE_50))
-                .padding(12)
-                .width(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(iced::Background::Color(theme::ERROR_RED)),
-                    border: iced::Border {
-                        radius: 8.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                })
-                .into(),
-            None => space_y(0.0).into(),
+        let status_box: Option<Element<'_, Message>> = match &self.import_status {
+            Some(Ok(message)) => Some(status_note(message, true)),
+            Some(Err(message)) => Some(status_note(message, false)),
+            None => None,
         };
 
         let import_row: Element<'_, Message> = if is_mobile {
@@ -246,79 +287,29 @@ impl MyApp {
                 .into()
         };
 
-        let importer_card = container(
-            column![
-                bold_text("GitHub Source Importer")
-                    .size(17)
-                    .color(theme::TEXT_SLATE_50),
-                space_y(4.0),
-                text("Paste a GitHub repo URL with a `sources/` directory. Plugins are installed into the app data folder.")
-                    .size(13)
-                    .color(theme::TEXT_SLATE_400),
-                space_y(12.0),
-                import_row,
-                space_y(8.0),
-                status_box,
-            ]
-            .spacing(4)
-        )
-        .padding(if is_mobile { 14 } else { 20 })
-        .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(iced::Background::Color(theme::BG_SLATE_850)),
-            border: iced::Border {
-                color: theme::BORDER_SLATE_800,
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..Default::default()
-        });
+        let importer_card = settings_card(
+            "Add sources from GitHub",
+            "Paste the URL of a GitHub repository with a `sources/` folder. \
+             Its sources are installed into the app's data folder.",
+            column![import_row].push(status_box).spacing(10),
+            is_mobile,
+        );
 
-        let epub_import_card = container(
-            column![
-                bold_text("Local EPUB Library")
-                    .size(17)
-                    .color(theme::TEXT_SLATE_50),
-                space_y(4.0),
-                text("Import an EPUB from your device. Metadata, cover art, table of contents, and reading progress are stored locally.")
-                    .size(13)
-                    .color(theme::TEXT_SLATE_400),
-                space_y(12.0),
-                button(
-                    bold_text("📚 Import EPUB")
-                        .size(13)
-                        .color(theme::TEXT_SLATE_50),
-                )
-                .on_press(Message::ImportEpub)
-                .padding(12)
-                .style(|_, status| button::Style {
-                    background: Some(iced::Background::Color(
-                        if status == button::Status::Hovered {
-                            theme::ACCENT_INDIGO_600
-                        } else {
-                            theme::ACCENT_INDIGO_500
-                        },
-                    )),
-                    border: iced::Border {
-                        radius: 8.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            ]
-            .spacing(4),
-        )
-        .padding(if is_mobile { 14 } else { 20 })
-        .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(iced::Background::Color(theme::BG_SLATE_850)),
-            border: iced::Border {
-                color: theme::BORDER_SLATE_800,
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..Default::default()
-        });
+        let epub_import_card = settings_card(
+            "Import an EPUB",
+            "Add a book from your device. Its cover, table of contents and your \
+             reading progress are kept locally.",
+            button(icon_label(
+                Icon::FileUp,
+                "Choose EPUB file",
+                13,
+                theme::TEXT_SLATE_50,
+            ))
+            .on_press(Message::ImportEpub)
+            .padding([12, 18])
+            .style(theme::primary_button),
+            is_mobile,
+        );
 
         let sources_list = column(self.sources.iter().map(|s| {
             let mut info = column![
@@ -333,10 +324,24 @@ impl MyApp {
 
             container(
                 row![
-                    info,
-                    space_fill_x(),
-                    text(&s.source.url).size(11).color(theme::TEXT_SLATE_400),
+                    container(icon(
+                        if s.source.id == "local" {
+                            Icon::Library
+                        } else {
+                            Icon::Globe
+                        },
+                        18.0,
+                        theme::ACCENT_INDIGO_400
+                    ))
+                    .padding(9)
+                    .style(theme::pill(
+                        theme::ACCENT_INDIGO_MUTED,
+                        iced::Color::TRANSPARENT
+                    )),
+                    info.width(Length::Fill),
+                    text(&s.source.url).size(11).color(theme::TEXT_SLATE_500),
                 ]
+                .spacing(12)
                 .align_y(Alignment::Center),
             )
             .padding(12)
@@ -346,7 +351,7 @@ impl MyApp {
                 border: iced::Border {
                     color: theme::BORDER_SLATE_700,
                     width: 1.0,
-                    radius: 8.0.into(),
+                    radius: theme::RADIUS.into(),
                 },
                 ..Default::default()
             })
@@ -354,32 +359,83 @@ impl MyApp {
         }))
         .spacing(8);
 
-        let active_sources_card = container(
-            column![
+        let active_sources_card = settings_card(
+            "Installed sources",
+            "Where Discover and Search find web novels.",
+            sources_list,
+            is_mobile,
+        );
+
+        let gap = if is_mobile { 12 } else { 16 };
+        let page: Element<'a, Message> = match self.settings_section {
+            SettingsSection::Sources => {
+                column![active_sources_card, epub_import_card, importer_card]
+                    .spacing(gap)
+                    .into()
+            }
+            SettingsSection::ReadAloud => self.render_voice_settings_card(is_mobile),
+            SettingsSection::Assistant => self.render_ai_settings_card(),
+            SettingsSection::Storage => self.render_storage_card(),
+        };
+
+        let tabs = row(SettingsSection::ALL.into_iter().map(|section| {
+            let (which, label) = section.label();
+            let selected = section == self.settings_section;
+            let color = if selected {
+                theme::TEXT_SLATE_50
+            } else {
+                theme::TEXT_SLATE_400
+            };
+            button(
                 row![
-                    bold_text("Active Sources")
-                        .size(17)
-                        .color(theme::TEXT_SLATE_50),
-                    space_fill_x(),
-                    text(format!("{} sources", self.sources.len()))
-                        .size(12)
-                        .color(theme::TEXT_SLATE_400),
+                    icon(
+                        which,
+                        15.0,
+                        if selected {
+                            theme::ACCENT_INDIGO_400
+                        } else {
+                            color
+                        }
+                    ),
+                    bold_text(label).size(13).color(color),
                 ]
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-                space_y(4.0),
-                text("Available scraper extensions used for discovering and reading web novels.")
-                    .size(13)
-                    .color(theme::TEXT_SLATE_400),
-                space_y(12.0),
-                sources_list,
-            ]
-            .spacing(4),
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::SettingsSectionSelected(section))
+            .padding([8, 14])
+            .style(move |_, status| button::Style {
+                background: Some(iced::Background::Color(if selected {
+                    theme::BG_SLATE_800
+                } else if status == button::Status::Hovered {
+                    theme::BG_SLATE_850
+                } else {
+                    iced::Color::TRANSPARENT
+                })),
+                border: iced::Border {
+                    color: if selected {
+                        theme::BORDER_SLATE_700
+                    } else {
+                        iced::Color::TRANSPARENT
+                    },
+                    width: 1.0,
+                    radius: theme::RADIUS.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+        }))
+        .spacing(4);
+        let tabs = container(
+            scrollable(tabs)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(3).scroller_width(3),
+                ))
+                .spacing(4),
         )
-        .padding(if is_mobile { 14 } else { 20 })
-        .width(Length::Fill)
+        .padding(4)
         .style(|_| container::Style {
-            background: Some(iced::Background::Color(theme::BG_SLATE_850)),
+            background: Some(iced::Background::Color(theme::BG_SLATE_950)),
             border: iced::Border {
                 color: theme::BORDER_SLATE_800,
                 width: 1.0,
@@ -388,29 +444,20 @@ impl MyApp {
             ..Default::default()
         });
 
-        scrollable(
-            column![
-                bold_text("Sources & Settings")
-                    .size(if is_mobile { 20 } else { 24 })
-                    .color(theme::TEXT_SLATE_50),
-                space_y(if is_mobile { 10.0 } else { 16.0 }),
-                self.render_voice_settings_card(is_mobile),
-                space_y(if is_mobile { 10.0 } else { 16.0 }),
-                self.render_ai_settings_card(),
-                space_y(if is_mobile { 10.0 } else { 16.0 }),
-                self.render_storage_card(),
-                space_y(if is_mobile { 10.0 } else { 16.0 }),
-                epub_import_card,
-                space_y(if is_mobile { 10.0 } else { 16.0 }),
-                importer_card,
-                space_y(if is_mobile { 10.0 } else { 16.0 }),
-                active_sources_card,
-            ]
+        column![
+            bold_text("Settings")
+                .size(if is_mobile { 20 } else { 26 })
+                .color(theme::TEXT_SLATE_50),
+            tabs,
+            scrollable(container(page).max_width(960).padding(iced::Padding {
+                right: 12.0,
+                ..Default::default()
+            }))
             .width(Length::Fill)
-            .spacing(4),
-        )
+            .height(Length::Fill),
+        ]
+        .spacing(if is_mobile { 12 } else { 16 })
         .width(Length::Fill)
-        .height(Length::Fill)
         .into()
     }
 }

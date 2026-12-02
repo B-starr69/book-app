@@ -9,10 +9,11 @@ use iced::widget::{button, column, container, pick_list, progress_bar, row, text
 use iced::{Alignment, Element, Length, Task};
 
 use crate::helpers::{bold_text, space_fill_x, space_y};
+use crate::icons::{Icon, icon_label};
 use crate::theme;
 use crate::tts_manager::TtsProvider;
 
-use super::listing::{primary_button, secondary_button};
+use super::listing::secondary_button;
 use super::{Message, MyApp};
 
 #[derive(Default)]
@@ -249,9 +250,15 @@ impl MyApp {
     ) -> Element<'a, Message> {
         let is_offline = self.tts_provider == TtsProvider::OnDevice;
         let provider_row = row![
-            choice_button("💻 Offline voices", is_offline, TtsProvider::OnDevice),
             choice_button(
-                "☁️ Cloud (OpenAI-compatible)",
+                Icon::Laptop,
+                "Offline voices",
+                is_offline,
+                TtsProvider::OnDevice
+            ),
+            choice_button(
+                Icon::Cloud,
+                "Cloud (OpenAI-compatible)",
                 !is_offline,
                 TtsProvider::Cloud
             ),
@@ -271,7 +278,15 @@ impl MyApp {
                 Message::SelectTtsVoice,
             )
             .padding(8);
-            let test = primary_button("🔊 Test voice", Message::TestTtsVoice);
+            let test = button(icon_label(
+                Icon::Volume,
+                "Test voice",
+                12,
+                theme::TEXT_SLATE_50,
+            ))
+            .on_press(Message::TestTtsVoice)
+            .padding([8, 14])
+            .style(theme::primary_button);
             if is_mobile {
                 column![picker.width(Length::Fill), test.width(Length::Fill)]
                     .spacing(8)
@@ -454,17 +469,25 @@ impl MyApp {
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into(),
-                _ if installed => text("✓ Installed")
-                    .size(12)
-                    .color(theme::TEXT_SLATE_400)
-                    .into(),
-                Some(_) => button(bold_text("Download").size(12).color(theme::TEXT_SLATE_500))
-                    .padding([7, 14])
-                    .into(),
-                None => primary_button(
+                _ if installed => {
+                    icon_label(Icon::Check, "Installed", 12, theme::SUCCESS_GREEN).into()
+                }
+                busy => button(icon_label(
+                    Icon::Download,
                     "Download",
-                    Message::Voices(VoiceMessage::Download(pack.id.clone())),
+                    12,
+                    if busy.is_some() {
+                        theme::TEXT_SLATE_500
+                    } else {
+                        theme::TEXT_SLATE_200
+                    },
+                ))
+                .on_press_maybe(
+                    busy.is_none()
+                        .then(|| Message::Voices(VoiceMessage::Download(pack.id.clone()))),
                 )
+                .padding([7, 12])
+                .style(theme::secondary_button)
                 .into(),
             };
             let family = match pack.family {
@@ -522,32 +545,38 @@ fn pack_row<'a>(
     .into()
 }
 
-fn choice_button(label: &str, selected: bool, provider: TtsProvider) -> Element<'_, Message> {
-    button(bold_text(label).size(12).color(if selected {
+fn choice_button(
+    which: Icon,
+    label: &str,
+    selected: bool,
+    provider: TtsProvider,
+) -> Element<'_, Message> {
+    let color = if selected {
         theme::TEXT_SLATE_50
     } else {
         theme::TEXT_SLATE_400
-    }))
-    .on_press(Message::SelectTtsProvider(provider))
-    .padding([6, 12])
-    .style(move |_, status| button::Style {
-        background: Some(iced::Background::Color(if selected {
-            theme::ACCENT_INDIGO_600
-        } else if status == button::Status::Hovered {
-            theme::BG_SLATE_750
-        } else {
-            theme::BG_SLATE_850
-        })),
-        border: iced::Border {
-            color: if selected {
-                theme::ACCENT_INDIGO_500
+    };
+    button(icon_label(which, label, 12, color))
+        .on_press(Message::SelectTtsProvider(provider))
+        .padding([7, 12])
+        .style(move |_, status| button::Style {
+            background: Some(iced::Background::Color(if selected {
+                theme::ACCENT_INDIGO_MUTED
+            } else if status == button::Status::Hovered {
+                theme::BG_SLATE_800
             } else {
-                theme::BORDER_SLATE_700
+                iced::Color::TRANSPARENT
+            })),
+            border: iced::Border {
+                color: if selected {
+                    theme::ACCENT_INDIGO_500
+                } else {
+                    theme::BORDER_SLATE_700
+                },
+                width: 1.0,
+                radius: theme::RADIUS.into(),
             },
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    })
-    .into()
+            ..Default::default()
+        })
+        .into()
 }

@@ -1,12 +1,13 @@
-use iced::widget::{Image, button, column, container, row, scrollable, text};
+use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length, Task};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use book_core::models::Book;
 
-use crate::book_render::RenderIcedBook;
+use crate::book_render::{RenderIcedBook, book_cover};
 use crate::helpers::{bold_text, space_fill_x, space_y};
+use crate::icons::{Icon, icon, icon_label};
 use crate::theme;
 
 use super::{Message, MyApp, Tab, same_book};
@@ -51,7 +52,11 @@ impl MyApp {
             return Task::none();
         };
         // Sources with a declared rate limit are paced by the core already.
-        let delay = if source.config.rate_limit.is_some() { 0 } else { 500 };
+        let delay = if source.config.rate_limit.is_some() {
+            0
+        } else {
+            500
+        };
         Task::perform(
             async move {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -273,9 +278,11 @@ impl MyApp {
                         if update.found > 0 {
                             check.updated += 1;
                         }
-                        if let Some(Book::WebNovel(wn)) = self.books.iter_mut().find(|b| {
-                            b.id() == update.book_id && b.source_id() == update.source_id
-                        }) {
+                        if let Some(Book::WebNovel(wn)) = self
+                            .books
+                            .iter_mut()
+                            .find(|b| b.id() == update.book_id && b.source_id() == update.source_id)
+                        {
                             wn.chapters_count = update.chapters_count;
                             wn.new_chapters = update.new_chapters;
                         }
@@ -440,53 +447,20 @@ impl MyApp {
                 .color(theme::TEXT_SLATE_50),
             space_y(0.0),
             container(text(count_text).size(12).color(theme::ACCENT_INDIGO_400))
-                .padding(iced::Padding {
-                    top: 3.0,
-                    right: 8.0,
-                    bottom: 3.0,
-                    left: 8.0
-                })
-                .style(|_| container::Style {
-                    background: Some(iced::Background::Color(theme::BG_SLATE_800)),
-                    border: iced::Border {
-                        color: theme::BORDER_SLATE_700,
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    ..Default::default()
-                }),
-            space_fill_x(),
-            button(
-                row![
-                    text("🔄").size(13),
-                    bold_text(" Refresh").size(12).color(theme::TEXT_SLATE_50),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-            )
-            .on_press(Message::LoadLibrary)
-            .style(|_, status| button::Style {
-                background: Some(iced::Background::Color(
-                    if status == button::Status::Hovered {
-                        theme::ACCENT_INDIGO_600
-                    } else {
-                        theme::ACCENT_INDIGO_500
-                    }
+                .padding([3, 10])
+                .style(theme::pill(
+                    theme::ACCENT_INDIGO_MUTED,
+                    iced::Color::TRANSPARENT
                 )),
-                border: iced::Border {
-                    radius: 6.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .padding(iced::Padding {
-                top: 7.0,
-                right: 12.0,
-                bottom: 7.0,
-                left: 12.0
-            })
+            space_fill_x(),
         ]
         .push(self.update_check_button())
+        .push(
+            button(icon(Icon::Refresh, 15.0, theme::TEXT_SLATE_300))
+                .on_press(Message::LoadLibrary)
+                .padding(8)
+                .style(theme::secondary_button),
+        )
         .spacing(10)
         .align_y(Alignment::Center)
         .width(Length::Fill);
@@ -494,8 +468,8 @@ impl MyApp {
         let content: Element<'_, Message> = if self.is_loading_library {
             container(
                 column![
-                    text("⏳").size(32),
-                    space_y(8.0),
+                    icon(Icon::Loader, 28.0, theme::TEXT_SLATE_500),
+                    space_y(10.0),
                     text("Loading library books...")
                         .size(15)
                         .color(theme::TEXT_SLATE_400),
@@ -510,8 +484,13 @@ impl MyApp {
         } else if library_books.is_empty() {
             container(
                 column![
-                    text("📚").size(48),
-                    space_y(10.0),
+                    container(icon(Icon::Library, 34.0, theme::ACCENT_INDIGO_400))
+                        .padding(18)
+                        .style(theme::pill(
+                            theme::ACCENT_INDIGO_MUTED,
+                            iced::Color::TRANSPARENT
+                        )),
+                    space_y(14.0),
                     bold_text("Your library is empty")
                         .size(19)
                         .color(theme::TEXT_SLATE_50),
@@ -520,37 +499,27 @@ impl MyApp {
                         .size(13)
                         .color(theme::TEXT_SLATE_400),
                     space_y(16.0),
-                    button(
-                        row![
-                            text("🧭").size(14),
-                            bold_text(" Explore Discover")
-                                .size(13)
-                                .color(theme::TEXT_SLATE_50),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                    )
-                    .on_press(Message::TabSelected(Tab::Discover))
-                    .padding(iced::Padding {
-                        top: 10.0,
-                        right: 18.0,
-                        bottom: 10.0,
-                        left: 18.0
-                    })
-                    .style(|_, status| button::Style {
-                        background: Some(iced::Background::Color(
-                            if status == button::Status::Hovered {
-                                theme::ACCENT_INDIGO_600
-                            } else {
-                                theme::ACCENT_INDIGO_500
-                            }
-                        )),
-                        border: iced::Border {
-                            radius: 8.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
+                    row![
+                        button(icon_label(
+                            Icon::Compass,
+                            "Explore Discover",
+                            13,
+                            theme::TEXT_SLATE_50
+                        ))
+                        .on_press(Message::TabSelected(Tab::Discover))
+                        .padding([10, 18])
+                        .style(theme::primary_button),
+                        button(icon_label(
+                            Icon::FileUp,
+                            "Import EPUB",
+                            13,
+                            theme::TEXT_SLATE_50
+                        ))
+                        .on_press(Message::ImportEpub)
+                        .padding([10, 18])
+                        .style(theme::secondary_button),
+                    ]
+                    .spacing(10),
                 ]
                 .align_x(Alignment::Center),
             )
@@ -561,9 +530,9 @@ impl MyApp {
             .into()
         } else {
             let (cover_w, cover_h) = if is_mobile {
-                (55.0, 75.0)
+                (54.0, 78.0)
             } else {
-                (65.0, 90.0)
+                (64.0, 92.0)
             };
 
             let mut grouped_books: BTreeMap<String, Vec<&Book>> = BTreeMap::new();
@@ -620,71 +589,24 @@ impl MyApp {
 
                 for book in group_books {
                     let base = book.base();
-                    let cover: Element<'_, Message> = if let Some(path) =
-                        book_core::storage::get_cover_path(
-                            &base.source_id,
-                            &base.id,
-                            &base.cover_url,
-                        ) {
-                        if path.exists() {
-                            let img = Image::new(iced::widget::image::Handle::from_path(path));
-                            img.width(cover_w)
-                                .height(cover_h)
-                                .content_fit(iced::ContentFit::Cover)
-                                .into()
-                        } else {
-                            container(text("📖").size(24))
-                                .width(Length::Fixed(cover_w))
-                                .height(Length::Fixed(cover_h))
-                                .align_x(Alignment::Center)
-                                .align_y(Alignment::Center)
-                                .style(|_| container::Style {
-                                    background: Some(iced::Background::Color(theme::BG_SLATE_800)),
-                                    border: iced::Border {
-                                        color: theme::BORDER_SLATE_700,
-                                        width: 1.0,
-                                        radius: 6.0.into(),
-                                    },
-                                    ..Default::default()
-                                })
-                                .into()
-                        }
-                    } else {
-                        container(text("📖").size(24))
-                            .width(Length::Fixed(cover_w))
-                            .height(Length::Fixed(cover_h))
-                            .align_x(Alignment::Center)
-                            .align_y(Alignment::Center)
-                            .style(|_| container::Style {
-                                background: Some(iced::Background::Color(theme::BG_SLATE_800)),
-                                border: iced::Border {
-                                    color: theme::BORDER_SLATE_700,
-                                    width: 1.0,
-                                    radius: 6.0.into(),
-                                },
-                                ..Default::default()
-                            })
-                            .into()
-                    };
+                    let cover = book_cover(base, cover_w, cover_h);
 
-                    let cover_container = container(cover).style(|_| container::Style {
-                        border: iced::Border {
-                            radius: 6.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
+                    let rating: Option<Element<'_, Message>> = (base.rating > 0.0).then(|| {
+                        row![
+                            icon(Icon::Star, 11.0, theme::STAR_AMBER),
+                            text(format!("{:.1}", base.rating))
+                                .size(12)
+                                .color(theme::STAR_AMBER),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center)
+                        .into()
                     });
 
-                    let rating_label = if base.rating > 0.0 {
-                        format!("⭐ {:.1}", base.rating)
-                    } else {
-                        "⭐ -".to_string()
-                    };
-
-                    let status_label = if base.status.is_empty() {
-                        "Novel"
-                    } else {
-                        &base.status
+                    let status_label = (!base.status.is_empty()).then_some(&base.status);
+                    let (new_chapters, progress) = match book {
+                        Book::WebNovel(wn) => (wn.new_chapters, None),
+                        Book::Novel(novel) => (0, Some(novel.read_fraction())),
                     };
                     let volume_label = match book {
                         Book::Novel(novel) => {
@@ -696,56 +618,68 @@ impl MyApp {
                             .map(|number| format!("Vol. {number}")),
                     };
 
+                    let mut meta = row![]
+                        .push(rating)
+                        .push(
+                            status_label
+                                .map(|label| text(label).size(12).color(theme::TEXT_SLATE_400)),
+                        )
+                        .push(
+                            volume_label
+                                .map(|label| text(label).size(12).color(theme::ACCENT_INDIGO_400)),
+                        )
+                        .spacing(10)
+                        .align_y(Alignment::Center);
+                    if let Some(progress) = progress.filter(|p| *p > 0.0) {
+                        meta = meta.push(
+                            text(format!("{:.0}% read", progress * 100.0))
+                                .size(12)
+                                .color(theme::TEXT_SLATE_400),
+                        );
+                    }
+                    if new_chapters > 0 {
+                        meta = meta.push(
+                            container(
+                                bold_text(format!("+{new_chapters} new"))
+                                    .size(11)
+                                    .color(theme::SUCCESS_GREEN),
+                            )
+                            .padding([2, 8])
+                            .style(theme::pill(
+                                theme::SUCCESS_GREEN_MUTED,
+                                iced::Color::TRANSPARENT,
+                            )),
+                        );
+                    }
+
                     let book_info = column![
                         bold_text(&base.title)
                             .size(if is_mobile { 14 } else { 16 })
                             .color(theme::TEXT_SLATE_50),
+                    ]
+                    .push((!base.author.is_empty()).then(|| {
                         text(&base.author)
                             .size(if is_mobile { 12 } else { 13 })
-                            .color(theme::TEXT_SLATE_400),
-                        space_y(2.0),
-                        row![
-                            text(rating_label).size(11).color(theme::STAR_AMBER),
-                            text("•").size(11).color(theme::TEXT_SLATE_500),
-                            text(status_label).size(11).color(theme::TEXT_SLATE_400),
-                            volume_label
-                                .map(|label| text(format!("• {label}"))
-                                    .size(11)
-                                    .color(theme::ACCENT_INDIGO_400))
-                                .unwrap_or_else(|| text("").size(11)),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                    ]
-                    .spacing(3)
+                            .color(theme::TEXT_SLATE_400)
+                    }))
+                    .push(meta)
+                    .spacing(5)
                     .width(Length::Fill);
 
-                    let arrow = text("→").size(16).color(theme::TEXT_SLATE_500);
-
-                    let card_row = row![cover_container, book_info, arrow]
-                        .spacing(14)
-                        .align_y(Alignment::Center)
-                        .width(Length::Fill);
+                    let card_row = row![
+                        cover,
+                        book_info,
+                        icon(Icon::ChevronRight, 18.0, theme::TEXT_SLATE_500)
+                    ]
+                    .spacing(16)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill);
 
                     let book_item = button(card_row)
                         .on_press(Message::ViewBook(Some(book.clone())))
                         .padding(if is_mobile { 10 } else { 12 })
                         .width(Length::Fill)
-                        .style(|_, status| button::Style {
-                            background: Some(iced::Background::Color(
-                                if status == button::Status::Hovered {
-                                    theme::BG_SLATE_750
-                                } else {
-                                    theme::BG_SLATE_850
-                                },
-                            )),
-                            border: iced::Border {
-                                color: theme::BORDER_SLATE_800,
-                                width: 1.0,
-                                radius: 10.0.into(),
-                            },
-                            ..Default::default()
-                        });
+                        .style(theme::card_button);
 
                     books_col = books_col.push(book_item);
                 }
@@ -814,22 +748,14 @@ impl MyApp {
             ),
             None => "Check for updates".to_string(),
         };
-        button(bold_text(label).size(12).color(theme::TEXT_SLATE_50))
-            .on_press_maybe(self.update_check.is_none().then_some(Message::CheckForUpdates))
-            .padding([7, 12])
-            .style(|_, status| button::Style {
-                background: Some(iced::Background::Color(match status {
-                    button::Status::Hovered => theme::BG_SLATE_750,
-                    _ => theme::BG_SLATE_800,
-                })),
-                text_color: theme::TEXT_SLATE_50,
-                border: iced::Border {
-                    color: theme::BORDER_SLATE_700,
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                ..Default::default()
-            })
+        button(icon_label(Icon::Download, label, 12, theme::TEXT_SLATE_50))
+            .on_press_maybe(
+                self.update_check
+                    .is_none()
+                    .then_some(Message::CheckForUpdates),
+            )
+            .padding([8, 14])
+            .style(theme::primary_button)
             .into()
     }
 
@@ -853,7 +779,10 @@ impl MyApp {
         };
         let (Some(db), Some(source)) = (
             self.database.clone(),
-            self.sources.iter().find(|s| s.source.id == source_id).cloned(),
+            self.sources
+                .iter()
+                .find(|s| s.source.id == source_id)
+                .cloned(),
         ) else {
             return Task::done(Message::BookChecked(
                 self.update_generation,
@@ -928,50 +857,47 @@ impl MyApp {
         book: &'a Book,
         is_mobile: bool,
     ) -> Element<'a, Message> {
-        let back_btn = button(
-            row![
-                text("←").size(16).color(theme::TEXT_SLATE_50),
-                bold_text(" Back").size(13).color(theme::TEXT_SLATE_50),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
+        // Back from a volume goes to its series, otherwise to the tab it was opened from.
+        let back_label = match (&self.parent_series, self.active_tab) {
+            (Some(_), _) => "Series",
+            (None, Tab::Library) => "Library",
+            (None, Tab::Discover) => "Discover",
+            (None, Tab::Search) => "Search",
+            (None, Tab::Settings) => "Back",
+        };
+        let back_btn = button(icon_label(
+            Icon::ArrowLeft,
+            back_label,
+            13,
+            theme::TEXT_SLATE_200,
+        ))
         .on_press(Message::ViewBook(None))
-        .style(|_, status| button::Style {
-            background: Some(iced::Background::Color(
-                if status == button::Status::Hovered {
-                    theme::BG_SLATE_700
-                } else {
-                    theme::BG_SLATE_800
+        .padding([7, 12])
+        .style(theme::ghost_button);
+
+        let header = container(row![back_btn].align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding(if is_mobile { [8, 8] } else { [10, 20] })
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(theme::BG_SLATE_950)),
+                border: iced::Border {
+                    color: theme::BORDER_SLATE_800,
+                    width: 1.0,
+                    ..Default::default()
                 },
-            )),
-            border: iced::Border {
-                color: theme::BORDER_SLATE_700,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            ..Default::default()
-        })
-        .padding(iced::Padding {
-            top: 8.0,
-            right: 14.0,
-            bottom: 8.0,
-            left: 14.0,
-        });
+                ..Default::default()
+            });
 
         let detail_element = match book {
             Book::Novel(novel) => novel.render_detail(self.show_book_menu, is_mobile),
             Book::WebNovel(wn) => wn.render_detail(self.show_book_menu, is_mobile),
         };
 
-        column![
-            back_btn,
-            space_y(if is_mobile { 10.0 } else { 16.0 }),
-            detail_element,
-        ]
-        .spacing(6)
-        .width(Length::Fill)
-        .into()
+        container(column![header, detail_element])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::page)
+            .into()
     }
 }
 

@@ -154,8 +154,8 @@ impl MyApp {
 
     pub(super) fn render_storage_card(&self) -> Element<'_, Message> {
         let header = row![
-            bold_text("📦 Downloads & storage")
-                .size(15)
+            bold_text("Downloads & storage")
+                .size(17)
                 .color(theme::TEXT_SLATE_50),
             space_fill_x(),
             text(format!("{} used", format_size(self.storage_used())))
@@ -230,16 +230,8 @@ impl MyApp {
 
         container(content)
             .width(Length::Fill)
-            .padding(16)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::BG_SLATE_850)),
-                border: iced::Border {
-                    color: theme::BORDER_SLATE_700,
-                    width: 1.0,
-                    radius: 12.0.into(),
-                },
-                ..Default::default()
-            })
+            .padding(20)
+            .style(theme::card)
             .into()
     }
 
@@ -343,7 +335,11 @@ fn item_row<'a>(
         .spacing(6)
         .align_y(Alignment::Center);
     if installed {
-        title = title.push(text("✓").size(12).color(theme::SUCCESS_GREEN));
+        title = title.push(crate::icons::icon(
+            crate::icons::Icon::Check,
+            13.0,
+            theme::SUCCESS_GREEN,
+        ));
     }
     if in_use {
         title = title.push(text("in use").size(11).color(theme::ACCENT_INDIGO_400));

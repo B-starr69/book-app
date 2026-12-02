@@ -24,7 +24,7 @@ mod tts;
 mod voices;
 
 pub use reader::ReaderShortcut;
-pub use settings::SavedPreferences;
+pub use settings::{SavedPreferences, SettingsSection};
 pub use tts::{TtsPrefetch, TtsRequest};
 
 /// What startup loads before the first frame: the database, installed sources and library.
@@ -61,6 +61,7 @@ pub enum Message {
     DatabaseInitialized(Result<InitialData, String>),
     WindowCloseRequested(iced::window::Id),
     TabSelected(Tab),
+    SettingsSectionSelected(SettingsSection),
     LoadLibrary,
     LibraryLoaded(Vec<Book>),
     LoadDiscoverData,
@@ -159,6 +160,7 @@ pub enum Message {
 
 pub struct MyApp {
     pub active_tab: Tab,
+    pub settings_section: SettingsSection,
     pub sources: Vec<SourceWithConfig>,
     pub discover_sections: Vec<HomeSection>,
     pub books: Vec<Book>,
@@ -270,6 +272,7 @@ impl MyApp {
             database_error: None,
             sources: Vec::new(),
             active_tab: Tab::Library,
+            settings_section: SettingsSection::default(),
             books: Vec::new(),
             is_loading_library: false,
             update_check: None,
@@ -353,7 +356,13 @@ impl MyApp {
                 self.database = Some(db);
                 self.sources = sources;
                 self.books = books;
-                self.selected_source_id = self.sources.first().map(|s| s.source.id.clone());
+                // Discover only lists online sources, so start on the first of those.
+                self.selected_source_id = self
+                    .sources
+                    .iter()
+                    .find(|s| s.source.id != "local")
+                    .or(self.sources.first())
+                    .map(|s| s.source.id.clone());
                 Task::batch([
                     self.load_ai_settings(),
                     self.load_preferences(),
@@ -375,6 +384,10 @@ impl MyApp {
                     }
                     _ => Task::none(),
                 }
+            }
+            Message::SettingsSectionSelected(section) => {
+                self.settings_section = section;
+                Task::none()
             }
             Message::Ai(message) => self.update_ai(message),
             Message::Voices(message) => self.update_voices(message),

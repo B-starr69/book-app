@@ -24,6 +24,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::helpers::{bold_text, space_fill_x, space_y};
 use crate::html_parser::{ReaderBlock, ReaderSpan};
+use crate::icons::{Icon, icon, icon_label};
 use crate::theme;
 
 use super::tts::tts_block_text;
@@ -1341,15 +1342,17 @@ impl MyApp {
     pub(super) fn render_ai_toggle_button(&self) -> Element<'_, Message> {
         let busy = self.ai.job.is_some();
         let is_open = self.ai.show_panel;
-        let label = if busy { " AI…" } else { " AI" };
-        button(
-            row![
-                text("✨").size(14),
-                bold_text(label).size(12).color(theme::TEXT_SLATE_50)
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
+        let label = if busy { "AI…" } else { "AI" };
+        button(icon_label(
+            Icon::Sparkles,
+            label,
+            12,
+            if is_open || busy {
+                theme::ACCENT_INDIGO_400
+            } else {
+                theme::TEXT_SLATE_50
+            },
+        ))
         .on_press(Message::Ai(AiMessage::TogglePanel))
         .padding([8, 12])
         .style(move |_, status| button::Style {
@@ -1376,12 +1379,12 @@ impl MyApp {
 
     pub(super) fn render_ai_overlay(&self, is_mobile: bool) -> Element<'_, Message> {
         let header = row![
-            text("✨").size(16),
+            icon(Icon::Sparkles, 17.0, theme::ACCENT_INDIGO_400),
             bold_text("Reading assistant")
                 .size(14)
                 .color(theme::TEXT_SLATE_50),
             space_fill_x(),
-            small_button("✕", Some(AiMessage::ClosePanel)),
+            close_button(AiMessage::ClosePanel),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -1781,9 +1784,9 @@ impl MyApp {
             small_button("Stop", Some(AiMessage::Cancel))
         } else {
             let label = if profile.is_some() {
-                "✨ Update summary"
+                "Update summary"
             } else {
-                "✨ Write full summary"
+                "Write full summary"
             };
             small_button(
                 label,
@@ -1819,7 +1822,7 @@ impl MyApp {
                         .size(16)
                         .color(theme::ACCENT_INDIGO_400),
                     space_fill_x(),
-                    small_button("✕", Some(AiMessage::CloseCharacter)),
+                    close_button(AiMessage::CloseCharacter),
                 ]
                 .align_y(Alignment::Center),
                 scrollable(body).height(Length::Shrink),
@@ -1930,11 +1933,17 @@ impl MyApp {
         let backend = self.ai.backend;
         let switch = row![
             backend_button(
-                "💻 On-device",
+                Icon::Laptop,
+                "On-device",
                 backend == AiBackend::Local,
                 AiBackend::Local
             ),
-            backend_button("☁️ Cloud", backend == AiBackend::Cloud, AiBackend::Cloud),
+            backend_button(
+                Icon::Cloud,
+                "Cloud",
+                backend == AiBackend::Cloud,
+                AiBackend::Cloud
+            ),
         ]
         .spacing(6);
 
@@ -1944,10 +1953,10 @@ impl MyApp {
         };
 
         let mut content = column![
-            bold_text("✨ Reading assistant")
-                .size(15)
+            bold_text("Reading assistant")
+                .size(17)
                 .color(theme::TEXT_SLATE_50),
-            muted("Chapter summaries, story recap, characters and Q&A.".into()),
+            muted("Chapter summaries, story recap, characters, Q&A and translation.".into()),
             space_y(8.0),
             switch,
             space_y(8.0),
@@ -1960,16 +1969,8 @@ impl MyApp {
 
         container(content)
             .width(Length::Fill)
-            .padding(16)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::BG_SLATE_850)),
-                border: iced::Border {
-                    color: theme::BORDER_SLATE_700,
-                    width: 1.0,
-                    radius: 12.0.into(),
-                },
-                ..Default::default()
-            })
+            .padding(20)
+            .style(theme::card)
             .into()
     }
 
@@ -2011,7 +2012,12 @@ impl MyApp {
         col = col.push(label("API KEY"));
         let key_row: Element<'_, Message> = if cloud.api_key.is_some() {
             row![
-                muted("🔑 Key set".into()),
+                row![
+                    icon(Icon::Key, 14.0, theme::SUCCESS_GREEN),
+                    text("API key saved").size(12).color(theme::TEXT_SLATE_300),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
                 space_fill_x(),
                 small_button("Forget key", Some(AiMessage::ForgetKey)),
             ]
@@ -2605,32 +2611,48 @@ fn download_progress<'a>(model: &ModelInfo, done: u64, total: u64) -> Element<'a
 }
 
 fn backend_button<'a>(
+    which: Icon,
     content: &'a str,
     selected: bool,
     backend: AiBackend,
 ) -> Element<'a, Message> {
-    button(text(content).size(13).color(if selected {
+    let color = if selected {
         theme::TEXT_SLATE_50
     } else {
         theme::TEXT_SLATE_400
-    }))
-    .on_press(Message::Ai(AiMessage::SetBackend(backend)))
-    .padding([7, 14])
-    .style(move |_, status| button::Style {
-        background: Some(iced::Background::Color(if selected {
-            theme::ACCENT_INDIGO_600
-        } else if status == button::Status::Hovered {
-            theme::BG_SLATE_700
-        } else {
-            theme::BG_SLATE_800
-        })),
-        border: iced::Border {
-            radius: 8.0.into(),
+    };
+    button(icon_label(which, content, 13, color))
+        .on_press(Message::Ai(AiMessage::SetBackend(backend)))
+        .padding([7, 14])
+        .style(move |_, status| button::Style {
+            background: Some(iced::Background::Color(if selected {
+                theme::ACCENT_INDIGO_MUTED
+            } else if status == button::Status::Hovered {
+                theme::BG_SLATE_800
+            } else {
+                iced::Color::TRANSPARENT
+            })),
+            border: iced::Border {
+                color: if selected {
+                    theme::ACCENT_INDIGO_500
+                } else {
+                    theme::BORDER_SLATE_700
+                },
+                width: 1.0,
+                radius: theme::RADIUS.into(),
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    })
-    .into()
+        })
+        .into()
+}
+
+/// The × that closes a panel or card.
+fn close_button<'a>(on_press: AiMessage) -> Element<'a, Message> {
+    button(icon(Icon::Close, 15.0, theme::TEXT_SLATE_400))
+        .on_press(Message::Ai(on_press))
+        .padding(6)
+        .style(theme::ghost_button)
+        .into()
 }
 
 fn small_button<'a>(content: &str, on_press: Option<AiMessage>) -> Element<'a, Message> {

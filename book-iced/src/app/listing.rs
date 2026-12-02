@@ -375,7 +375,10 @@ fn browse_summary(filters: &[Filter], values: &FilterValues) -> String {
         };
         match (&f.kind, value) {
             (FilterKind::Select { options, .. }, FilterValue::Text(v)) => {
-                let name = options.iter().find(|o| &o.value == v).map(|o| o.name.as_str());
+                let name = options
+                    .iter()
+                    .find(|o| &o.value == v)
+                    .map(|o| o.name.as_str());
                 let is_first = parts.is_empty();
                 match name {
                     // Always name the first select (usually the sort order).
@@ -405,7 +408,10 @@ fn filter_control<'a>(
 ) -> Element<'a, Message> {
     let id = filter.id.clone();
     let label = text(&filter.name).size(12).color(theme::TEXT_SLATE_400);
-    let value = values.get(&filter.id).cloned().unwrap_or_else(|| filter.default_value());
+    let value = values
+        .get(&filter.id)
+        .cloned()
+        .unwrap_or_else(|| filter.default_value());
 
     match &filter.kind {
         FilterKind::Select { options, .. } => {
@@ -488,11 +494,11 @@ fn filter_control<'a>(
 fn chip_style(on: bool, status: button::Status) -> button::Style {
     button::Style {
         background: Some(iced::Background::Color(if on {
-            theme::ACCENT_INDIGO_600
+            theme::ACCENT_INDIGO_MUTED
         } else if status == button::Status::Hovered {
-            theme::BG_SLATE_750
+            theme::BG_SLATE_800
         } else {
-            theme::BG_SLATE_850
+            iced::Color::TRANSPARENT
         })),
         border: iced::Border {
             color: if on {
@@ -511,35 +517,12 @@ pub(super) fn primary_button(label: &str, on_press: Message) -> button::Button<'
     button(bold_text(label).size(12).color(theme::TEXT_SLATE_50))
         .on_press(on_press)
         .padding([7, 14])
-        .style(|_, status| button::Style {
-            background: Some(iced::Background::Color(if status == button::Status::Hovered {
-                theme::ACCENT_INDIGO_600
-            } else {
-                theme::ACCENT_INDIGO_500
-            })),
-            border: iced::Border {
-                radius: 6.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
+        .style(theme::primary_button)
 }
 
 pub(super) fn secondary_button(label: &str, on_press: Message) -> button::Button<'_, Message> {
-    button(bold_text(label).size(12).color(theme::TEXT_SLATE_300))
+    button(bold_text(label).size(12).color(theme::TEXT_SLATE_200))
         .on_press(on_press)
         .padding([7, 14])
-        .style(|_, status| button::Style {
-            background: Some(iced::Background::Color(if status == button::Status::Hovered {
-                theme::BG_SLATE_750
-            } else {
-                theme::BG_SLATE_850
-            })),
-            border: iced::Border {
-                color: theme::BORDER_SLATE_700,
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..Default::default()
-        })
+        .style(theme::secondary_button)
 }

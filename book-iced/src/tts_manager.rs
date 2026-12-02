@@ -16,8 +16,8 @@ pub enum TtsProvider {
 impl std::fmt::Display for TtsProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TtsProvider::OnDevice => write!(f, "💻 Offline voices"),
-            TtsProvider::Cloud => write!(f, "☁️ Cloud (OpenAI-compatible)"),
+            TtsProvider::OnDevice => write!(f, "Offline voices"),
+            TtsProvider::Cloud => write!(f, "Cloud (OpenAI-compatible)"),
         }
     }
 }

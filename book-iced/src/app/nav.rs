@@ -2,37 +2,52 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 use crate::helpers::{bold_text, space_fill_x, space_fill_y};
+use crate::icons::{Icon, icon};
 use crate::theme;
 
 use super::{Message, MyApp, Tab};
 
+const TABS: [(Icon, &str, Tab); 4] = [
+    (Icon::Library, "Library", Tab::Library),
+    (Icon::Compass, "Discover", Tab::Discover),
+    (Icon::Search, "Search", Tab::Search),
+    (Icon::Settings, "Settings", Tab::Settings),
+];
+
+/// The app's mark: an open book on an indigo tile.
+fn logo<'a>(size: f32) -> Element<'a, Message> {
+    container(icon(Icon::BookOpen, size * 0.55, theme::TEXT_SLATE_50))
+        .center(size)
+        .style(move |_| container::Style {
+            background: Some(iced::Background::Gradient(
+                iced::gradient::Linear::new(iced::Radians(2.4))
+                    .add_stop(0.0, theme::ACCENT_INDIGO_400)
+                    .add_stop(1.0, theme::ACCENT_INDIGO_600)
+                    .into(),
+            )),
+            border: iced::Border {
+                radius: (size * 0.28).into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
 impl MyApp {
     pub(super) fn render_mobile_header(&self) -> Element<'_, Message> {
-        let (icon, title_str) = match self.active_tab {
-            Tab::Library => ("📚", "My Library"),
-            Tab::Discover => ("🧭", "Discover"),
-            Tab::Search => ("🔍", "Search"),
-            Tab::Settings => ("⚙️", "Settings"),
-        };
+        // Each page has its own title; the bar carries the app's name.
+        let title_str = "Novel Reader";
 
         container(
             row![
-                row![
-                    text(icon).size(18),
-                    bold_text(title_str).size(17).color(theme::TEXT_SLATE_50),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                logo(28.0),
+                bold_text(title_str).size(17).color(theme::TEXT_SLATE_50),
                 space_fill_x(),
-                text("Novel Reader").size(12).color(theme::TEXT_SLATE_400),
             ]
+            .spacing(10)
             .align_y(Alignment::Center)
-            .padding(iced::Padding {
-                top: 12.0,
-                right: 16.0,
-                bottom: 12.0,
-                left: 16.0,
-            }),
+            .padding([10, 14]),
         )
         .width(Length::Fill)
         .style(|_| container::Style {
@@ -48,23 +63,24 @@ impl MyApp {
     }
 
     pub(super) fn render_mobile_bottom_bar(&self) -> Element<'_, Message> {
-        let tabs = [
-            ("📚", "Library", Tab::Library),
-            ("🧭", "Discover", Tab::Discover),
-            ("🔍", "Search", Tab::Search),
-            ("⚙️", "Settings", Tab::Settings),
-        ];
-
         let mut bar_row = row![]
             .spacing(6)
             .width(Length::Fill)
             .align_y(Alignment::Center);
 
-        for (icon, label, tab) in tabs {
+        for (which, label, tab) in TABS {
             let is_selected = self.active_tab == tab && self.viewed_book.is_none();
             let tab_btn = button(
                 column![
-                    text(icon).size(18),
+                    icon(
+                        which,
+                        20.0,
+                        if is_selected {
+                            theme::ACCENT_INDIGO_400
+                        } else {
+                            theme::TEXT_SLATE_400
+                        }
+                    ),
                     bold_text(label).size(11).color(if is_selected {
                         theme::TEXT_SLATE_50
                     } else {
@@ -121,65 +137,46 @@ impl MyApp {
     }
 
     pub(super) fn render_desktop_sidebar(&self) -> Element<'_, Message> {
-        let branding = container(column![
-            row![
-                container(text("📖").size(22))
-                    .padding(8)
-                    .style(|_| container::Style {
-                        background: Some(iced::Background::Color(theme::ACCENT_INDIGO_MUTED)),
-                        border: iced::Border {
-                            color: theme::ACCENT_INDIGO_500,
-                            width: 1.0,
-                            radius: 8.0.into(),
-                        },
-                        ..Default::default()
-                    }),
-                column![
-                    bold_text("Novel Reader")
-                        .size(16)
-                        .color(theme::TEXT_SLATE_50),
-                    text("Mobile & PC").size(11).color(theme::TEXT_SLATE_400),
-                ]
-                .spacing(2),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        ])
-        .padding(iced::Padding {
-            top: 20.0,
-            right: 16.0,
-            bottom: 18.0,
-            left: 16.0,
-        });
-
-        let nav_items = column![
-            self.desktop_nav_button("📚", "Library", Tab::Library),
-            self.desktop_nav_button("🧭", "Discover", Tab::Discover),
-            self.desktop_nav_button("🔍", "Search", Tab::Search),
-            self.desktop_nav_button("⚙️", "Sources & Settings", Tab::Settings),
-        ]
-        .spacing(6)
-        .padding(iced::Padding {
-            top: 0.0,
-            right: 12.0,
-            bottom: 0.0,
-            left: 12.0,
-        });
-
-        let footer = container(
-            row![
-                container(text("●").size(10).color(theme::SUCCESS_GREEN)),
-                text("Online • v0.2.0")
-                    .size(12)
+        let branding = row![
+            logo(36.0),
+            column![
+                bold_text("Novel Reader")
+                    .size(16)
+                    .color(theme::TEXT_SLATE_50),
+                text("Read, listen, translate")
+                    .size(11)
                     .color(theme::TEXT_SLATE_500),
             ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding(16);
+            .spacing(1),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .padding([22, 18]);
 
-        container(column![branding, nav_items, space_fill_y(), footer,])
-            .width(Length::Fixed(230.0))
+        let nav_items = column(
+            TABS.into_iter()
+                .map(|(which, label, tab)| self.desktop_nav_button(which, label, tab)),
+        )
+        .spacing(4)
+        .padding([0, 12]);
+
+        let in_library = self.books.iter().filter(|b| b.base().in_library).count();
+        let footer = column![
+            text(match in_library {
+                1 => "1 book in your library".to_string(),
+                n => format!("{n} books in your library"),
+            })
+            .size(12)
+            .color(theme::TEXT_SLATE_500),
+            text(concat!("Version ", env!("CARGO_PKG_VERSION")))
+                .size(11)
+                .color(theme::BG_SLATE_700),
+        ]
+        .spacing(2)
+        .padding([16, 20]);
+
+        container(column![branding, nav_items, space_fill_y(), footer])
+            .width(Length::Fixed(224.0))
             .height(Length::Fill)
             .style(|_| container::Style {
                 background: Some(iced::Background::Color(theme::BG_SLATE_950)),
@@ -195,14 +192,22 @@ impl MyApp {
 
     pub(super) fn desktop_nav_button<'a>(
         &self,
-        icon: &'a str,
+        which: Icon,
         label: &'a str,
         tab: Tab,
     ) -> Element<'a, Message> {
         let is_selected = self.active_tab == tab && self.viewed_book.is_none();
         button(
             row![
-                text(icon).size(16),
+                icon(
+                    which,
+                    18.0,
+                    if is_selected {
+                        theme::ACCENT_INDIGO_400
+                    } else {
+                        theme::TEXT_SLATE_400
+                    }
+                ),
                 bold_text(label).size(14).color(if is_selected {
                     theme::TEXT_SLATE_50
                 } else {
@@ -214,22 +219,17 @@ impl MyApp {
         )
         .on_press(Message::TabSelected(tab))
         .width(Length::Fill)
-        .padding(iced::Padding {
-            top: 10.0,
-            right: 14.0,
-            bottom: 10.0,
-            left: 14.0,
-        })
+        .padding([10, 14])
         .style(move |_, status| button::Style {
             background: Some(iced::Background::Color(if is_selected {
-                theme::ACCENT_INDIGO_600
+                theme::ACCENT_INDIGO_MUTED
             } else if status == button::Status::Hovered {
                 theme::BG_SLATE_850
             } else {
                 iced::Color::TRANSPARENT
             })),
             border: iced::Border {
-                radius: 8.0.into(),
+                radius: theme::RADIUS.into(),
                 ..Default::default()
             },
             ..Default::default()
