@@ -679,7 +679,7 @@ fn short_forms<'a>(name: &'a str, known: &[&str]) -> Vec<&'a str> {
 ///   "Felt" isn't the verb "felt"; and for words over three letters a changed last letter and up
 ///   to two more ("slum" in "slums", "Москва" in "Москве"). Korean words also take particles
 ///   ("수바루" in "수바루는").
-fn mentions(text: &str, term: &str) -> bool {
+pub fn mentions(text: &str, term: &str) -> bool {
     let term = term.trim();
     if term.is_empty() {
         return false;
