@@ -1781,13 +1781,19 @@ impl TranslationJob {
                 for paragraph in &batch {
                     if let std::collections::hash_map::Entry::Vacant(slot) = done.entry(paragraph.0)
                     {
+                        // A paragraph that fails again on its own only counts as failed;
+                        // stopping is the only error that ends the chapter here.
                         let alone = std::slice::from_ref(paragraph);
-                        if let Some(text) = self
-                            .translate_batch(alone, story, glossary, &from)
-                            .await?
-                            .remove(&paragraph.0)
-                        {
-                            slot.insert(text);
+                        match self.translate_batch(alone, story, glossary, &from).await {
+                            Ok(mut retried) => {
+                                if let Some(text) = retried.remove(&paragraph.0) {
+                                    slot.insert(text);
+                                }
+                            }
+                            Err(error) if error.contains(&book_core::ai::Cancelled.to_string()) => {
+                                return Err(error);
+                            }
+                            Err(_) => {}
                         }
                     }
                 }

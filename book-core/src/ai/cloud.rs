@@ -165,16 +165,33 @@ pub async fn generate(
         bail!("Pick a model for the cloud provider in Settings");
     }
     let body = chat_body(config, prompt);
-    let mut response = config
-        .request(&client()?, reqwest::Method::POST, "chat/completions")
-        .json(&body)
-        .send()
-        .await
-        .context("Couldn't reach the provider")?;
-    if !response.status().is_success() {
+    let client = client()?;
+    let mut retries = RETRY_WAITS.iter();
+    let mut response = loop {
+        let response = config
+            .request(&client, reqwest::Method::POST, "chat/completions")
+            .json(&body)
+            .send()
+            .await
+            .context("Couldn't reach the provider")?;
+        let status = response.status().as_u16();
+        if response.status().is_success() {
+            break response;
+        }
+        // Rate limits and overloaded servers usually clear within seconds: wait and ask again,
+        // as long as the provider asks for a reasonable wait.
+        if matches!(status, 429 | 503) {
+            if let Some(&wait) = retries.next() {
+                let wait = retry_after(&response).unwrap_or(wait);
+                if wait <= MAX_RETRY_WAIT {
+                    wait_unless_cancelled(wait, cancel).await?;
+                    continue;
+                }
+            }
+        }
         checked_body(response).await?;
         unreachable!("checked_body errors on failure statuses");
-    }
+    };
 
     let mut reply = String::new();
     // Server-sent events: `data: {json}` lines; chunks can split lines and UTF-8 characters.
@@ -215,6 +232,40 @@ pub async fn generate(
         }
     }
     Ok(reply)
+}
+
+/// How long to wait before each new attempt after a rate limit (HTTP 429) or an overloaded
+/// server (503), when the provider doesn't say.
+const RETRY_WAITS: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+];
+
+/// Longer waits than this are not worth sitting through: the error is shown instead.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
+
+/// The wait the provider asked for in a `Retry-After` header, in seconds.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
+    let seconds: f64 = value.to_str().ok()?.trim().parse().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
+}
+
+/// Sleeps for `wait`, stopping early with `Cancelled` when asked to.
+async fn wait_unless_cancelled(wait: Duration, cancel: &AtomicBool) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!(Cancelled);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(200))).await;
+    }
 }
 
 /// Turns `text` into speech with `POST /audio/speech` and returns the MP3 bytes.
@@ -358,6 +409,36 @@ mod tests {
             .to_string();
         assert!(err.contains("check your API key"), "{err}");
         assert!(err.contains("Incorrect API key provided"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn retries_after_a_rate_limit() {
+        let limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+        let base = fake_server(vec![
+            limited.clone(),
+            limited,
+            http("200 OK", "text/event-stream", sse),
+        ])
+        .await;
+        let reply = generate(&config(base), &prompt(), &AtomicBool::new(false), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(reply, "ok");
+    }
+
+    #[tokio::test]
+    async fn gives_up_when_the_provider_asks_for_a_long_wait() {
+        let limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Type: application/json\r\nContent-Length: 35\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"daily quota\"}}".to_string();
+        let base = fake_server(vec![limited]).await;
+        let err = generate(&config(base), &prompt(), &AtomicBool::new(false), |_| {})
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("rate limited") && err.contains("daily quota"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
