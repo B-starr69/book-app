@@ -179,18 +179,20 @@ pub async fn generate(
             break response;
         }
         // Rate limits and overloaded servers usually clear within seconds: wait and ask again,
-        // as long as the provider asks for a reasonable wait.
-        if matches!(status, 429 | 503) {
+        // as long as the provider asks for a reasonable wait and the allowance isn't used up.
+        let suggested = retry_after(&response);
+        let body = response.text().await.unwrap_or_default();
+        let message = error_message(&body);
+        if matches!(status, 429 | 503) && !allowance_used_up(&message) {
             if let Some(&wait) = retries.next() {
-                let wait = retry_after(&response).unwrap_or(wait);
+                let wait = suggested.unwrap_or(wait);
                 if wait <= MAX_RETRY_WAIT {
                     wait_unless_cancelled(wait, cancel).await?;
                     continue;
                 }
             }
         }
-        checked_body(response).await?;
-        unreachable!("checked_body errors on failure statuses");
+        return Err(failure(status, &message));
     };
 
     let mut reply = String::new();
@@ -309,10 +311,15 @@ async fn checked_body(response: reqwest::Response) -> Result<String> {
     if status.is_success() {
         return Ok(body);
     }
-    let message = serde_json::from_str::<Value>(&body)
+    Err(failure(status.as_u16(), &error_message(&body)))
+}
+
+/// The provider's own words from an error body: OpenAI-style `{error: {message}}`, Gemini's
+/// list form, Cloudflare's `{errors: [{message}]}` or a bare `{message}`; else the body's start.
+fn error_message(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| {
-            // OpenAI-style `{error: {message}}`, Gemini's list form, or a bare `{message}`.
             let error = if v.is_array() {
                 v[0]["error"].clone()
             } else {
@@ -321,17 +328,46 @@ async fn checked_body(response: reqwest::Response) -> Result<String> {
             error["message"]
                 .as_str()
                 .or_else(|| error.as_str())
+                .or_else(|| v["errors"][0]["message"].as_str())
                 .or_else(|| v["message"].as_str())
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| body.chars().take(200).collect());
-    let hint = match status.as_u16() {
+        .unwrap_or_else(|| body.chars().take(200).collect())
+}
+
+/// Whether a rate-limit message says a daily or monthly allowance, credits or billing ran out:
+/// that doesn't clear in seconds, so asking again only delays the error. A per-minute quota
+/// does clear, so "quota" alone doesn't count.
+fn allowance_used_up(message: &str) -> bool {
+    let message = message.to_lowercase();
+    [
+        "daily",
+        "per day",
+        "per_day",
+        "per-day",
+        "monthly",
+        "per month",
+        "per_month",
+        "allocation",
+        "credit",
+        "billing",
+        "insufficient_quota",
+        "current quota",
+    ]
+    .iter()
+    .any(|sign| message.contains(sign))
+}
+
+fn failure(status: u16, message: &str) -> anyhow::Error {
+    let hint = match status {
         401 | 403 => " (check your API key)",
         404 => " (check the base URL and model)",
         429 => " (rate limited or out of credits)",
         _ => "",
     };
-    bail!("{status}{hint}: {message}")
+    let status = reqwest::StatusCode::from_u16(status)
+        .map_or_else(|_| status.to_string(), |s| s.to_string());
+    anyhow!("{status}{hint}: {message}")
 }
 
 #[cfg(test)]
@@ -439,6 +475,51 @@ mod tests {
             err.contains("rate limited") && err.contains("daily quota"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_used_up_daily_allowance_is_not_asked_again() {
+        let body = r#"{"errors":[{"message":"AiError: you have used up your daily free allocation of 10,000 neurons","code":4006}],"success":false}"#;
+        // Only one response is served: asking again would fail to connect instead.
+        let base = fake_server(vec![http(
+            "429 Too Many Requests",
+            "application/json",
+            body,
+        )])
+        .await;
+        let started = std::time::Instant::now();
+        let err = generate(&config(base), &prompt(), &AtomicBool::new(false), |_| {})
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "waited before failing"
+        );
+        assert!(
+            err.starts_with(
+                "429 Too Many Requests (rate limited or out of credits): AiError: you have used up"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn only_allowances_that_last_are_used_up() {
+        assert!(allowance_used_up(
+            "You exceeded your current quota, please check your plan and billing details."
+        ));
+        assert!(allowance_used_up(
+            "Quota exceeded for metric: generate_requests_per_day"
+        ));
+        assert!(!allowance_used_up(
+            "Quota exceeded for metric: generate_requests_per_minute"
+        ));
+        assert!(!allowance_used_up("Rate limit reached for requests"));
+        // Groq's per-minute limit suggests upgrading, but still clears in seconds.
+        assert!(!allowance_used_up(
+            "Rate limit reached on tokens per minute (TPM). Upgrade to Dev Tier today"
+        ));
     }
 
     #[tokio::test]
