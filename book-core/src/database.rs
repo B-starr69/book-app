@@ -258,6 +258,20 @@ impl Database {
                 PRIMARY KEY (source_id, book_id, language, term));",
             )
             .await?;
+        // Entries from before the reader was asked to check new ones count as checked.
+        if !self
+            .column_exists("translation_glossary", "unchecked")
+            .await?
+        {
+            self.conn
+                .execute_batch(
+                    "ALTER TABLE translation_glossary
+                     ADD COLUMN unchecked INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE translation_glossary
+                     ADD COLUMN context TEXT NOT NULL DEFAULT '';",
+                )
+                .await?;
+        }
         // Notes from before versioning stay readable and simply count as version 0.
         if !self
             .column_exists("ai_chapter_notes", "notes_version")
@@ -594,7 +608,12 @@ impl Database {
             .execute(
                 "UPDATE webnovels SET chapters_count = ?3, new_chapters = ?4
                  WHERE book_id = ?1 AND source_id = ?2",
-                params![book_id, source_id, chapters_count as i64, new_chapters as i64],
+                params![
+                    book_id,
+                    source_id,
+                    chapters_count as i64,
+                    new_chapters as i64
+                ],
             )
             .await?;
         Ok(())
@@ -1581,7 +1600,8 @@ impl Database {
             let mut rows = self
                 .conn
                 .query(
-                    "SELECT term, translation, gender, edited FROM translation_glossary
+                    "SELECT term, translation, gender, edited, unchecked, context
+                     FROM translation_glossary
                      WHERE source_id = ?1 AND book_id = ?2 AND language = ?3
                      ORDER BY rowid",
                     params![source_id.to_string(), book, language.to_string()],
@@ -1594,6 +1614,8 @@ impl Database {
                     translation: row.get(1)?,
                     gender: crate::ai::prompts::Gender::parse(&gender).unwrap_or_default(),
                     edited: row.get::<i64>(3)? != 0,
+                    unchecked: row.get::<i64>(4)? != 0,
+                    context: row.get(5)?,
                 };
                 match entries.iter_mut().find(|e| e.term == entry.term) {
                     Some(earlier) => *earlier = entry,
@@ -1618,11 +1640,13 @@ impl Database {
             self.conn
                 .execute(
                     "INSERT INTO translation_glossary
-                     (source_id, book_id, language, term, translation, gender, edited, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     (source_id, book_id, language, term, translation, gender, edited, updated_at,
+                      unchecked, context)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                      ON CONFLICT(source_id, book_id, language, term) DO UPDATE SET
                        translation = excluded.translation, gender = excluded.gender,
-                       edited = excluded.edited, updated_at = excluded.updated_at
+                       edited = excluded.edited, updated_at = excluded.updated_at,
+                       unchecked = excluded.unchecked, context = excluded.context
                      WHERE translation_glossary.edited = 0 OR excluded.edited = 1",
                     params![
                         source_id.to_string(),
@@ -1632,10 +1656,47 @@ impl Database {
                         entry.translation.clone(),
                         entry.gender.as_str(),
                         entry.edited as i64,
-                        now
+                        now,
+                        entry.unchecked as i64,
+                        entry.context.clone()
                     ],
                 )
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// Marks glossary entries as checked by the reader, in whichever volume of the series they
+    /// were saved.
+    pub async fn check_glossary_terms(
+        &self,
+        source_id: &str,
+        book_id: &str,
+        language: &str,
+        terms: &[String],
+    ) -> Result<(), libsql::Error> {
+        let mut books: Vec<String> = self
+            .earlier_volumes(source_id, book_id)
+            .await?
+            .into_iter()
+            .map(|(volume, _)| volume)
+            .collect();
+        books.push(book_id.to_string());
+        for book in books {
+            for term in terms {
+                self.conn
+                    .execute(
+                        "UPDATE translation_glossary SET unchecked = 0
+                         WHERE source_id = ?1 AND book_id = ?2 AND language = ?3 AND term = ?4",
+                        params![
+                            source_id.to_string(),
+                            book.clone(),
+                            language.to_string(),
+                            term.clone()
+                        ],
+                    )
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -1906,11 +1967,26 @@ mod tests {
         db.save_translation("src", "book", "ch1", "en", &translation)
             .await
             .unwrap();
-        let stored = db.get_translation("src", "book", "ch1", "en").await.unwrap();
+        let stored = db
+            .get_translation("src", "book", "ch1", "en")
+            .await
+            .unwrap();
         assert_eq!(stored, Some(translation));
-        assert_eq!(db.get_translation("src", "book", "ch1", "fr").await.unwrap(), None);
-        db.delete_translation("src", "book", "ch1", "en").await.unwrap();
-        assert_eq!(db.get_translation("src", "book", "ch1", "en").await.unwrap(), None);
+        assert_eq!(
+            db.get_translation("src", "book", "ch1", "fr")
+                .await
+                .unwrap(),
+            None
+        );
+        db.delete_translation("src", "book", "ch1", "en")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_translation("src", "book", "ch1", "en")
+                .await
+                .unwrap(),
+            None
+        );
         drop(db);
         let _ = std::fs::remove_file(path);
     }
@@ -1926,8 +2002,14 @@ mod tests {
         .unwrap();
 
         let extra = vec![
-            crate::models::InfoField { label: "Views".into(), value: "75.7M".into() },
-            crate::models::InfoField { label: "Rank".into(), value: "#1".into() },
+            crate::models::InfoField {
+                label: "Views".into(),
+                value: "75.7M".into(),
+            },
+            crate::models::InfoField {
+                label: "Rank".into(),
+                value: "#1".into(),
+            },
         ];
         let book = Book::Novel(Novel {
             base: BaseBook {
@@ -2244,10 +2326,7 @@ mod tests {
         database.delete_book("series-page", "local").await.unwrap();
         database
             .conn
-            .execute(
-                "DELETE FROM chapters WHERE volume_id = 'series-page'",
-                (),
-            )
+            .execute("DELETE FROM chapters WHERE volume_id = 'series-page'", ())
             .await
             .unwrap();
 
@@ -2261,10 +2340,7 @@ mod tests {
         // Once they're unique they can be used.
         database
             .conn
-            .execute(
-                "DELETE FROM books WHERE id LIKE 'year2-%'",
-                (),
-            )
+            .execute("DELETE FROM books WHERE id LIKE 'year2-%'", ())
             .await
             .unwrap();
         database
@@ -2369,7 +2445,12 @@ mod tests {
             .await
             .unwrap();
 
-        let ignored = async |book: &str| database.get_ignored_characters("local", book).await.unwrap();
+        let ignored = async |book: &str| {
+            database
+                .get_ignored_characters("local", book)
+                .await
+                .unwrap()
+        };
         assert_eq!(ignored("vol-1").await, ["If"]);
         assert_eq!(ignored("vol-2").await, ["Look", "If"]);
 
@@ -2386,6 +2467,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_glossary_entries_wait_to_be_checked_in_their_own_volume() {
+        use crate::translate::GlossaryEntry;
+        let path = "glossary-check-test.db";
+        let database = series_with_repeating_numbers(path).await;
+        let learned = |term: &str| GlossaryEntry {
+            term: term.to_string(),
+            translation: format!("{term} (fr)"),
+            unchecked: true,
+            context: format!("A line with {term}."),
+            ..GlossaryEntry::default()
+        };
+        database
+            .save_glossary_entries("local", "vol-1", "fr", &[learned("mana")])
+            .await
+            .unwrap();
+        database
+            .save_glossary_entries("local", "vol-2", "fr", &[learned("od"), learned("lagmite")])
+            .await
+            .unwrap();
+        let unchecked = async || {
+            database
+                .get_glossary("local", "vol-2", "fr")
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.unchecked)
+                .map(|e| (e.term, e.context))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unchecked().await.len(), 3);
+        assert!(unchecked()
+            .await
+            .contains(&("od".into(), "A line with od.".into())));
+
+        // "mana" was saved with volume 1, and is checked there from volume 2.
+        database
+            .check_glossary_terms("local", "vol-2", "fr", &["mana".into(), "od".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            unchecked().await,
+            [("lagmite".into(), "A line with lagmite.".into())]
+        );
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn test_glossary_carries_over_and_keeps_the_readers_edits() {
         use crate::ai::prompts::Gender;
         use crate::translate::GlossaryEntry;
@@ -2396,13 +2526,17 @@ mod tests {
             translation: translation.to_string(),
             gender: Gender::Male,
             edited,
+            ..GlossaryEntry::default()
         };
         database
             .save_glossary_entries(
                 "local",
                 "vol-1",
                 "ar",
-                &[entry("林雷", "لين لي", false), entry("德林", "دي لين", false)],
+                &[
+                    entry("林雷", "لين لي", false),
+                    entry("德林", "دي لين", false),
+                ],
             )
             .await
             .unwrap();

@@ -47,6 +47,13 @@ pub struct GlossaryEntry {
     /// Set by the reader rather than filled in from the notes; never overwritten by them.
     #[serde(default)]
     pub edited: bool,
+    /// Added by the assistant and not yet looked at by the reader, who is asked to check it.
+    #[serde(default)]
+    pub unchecked: bool,
+    /// Where an added entry came from, to check it by: the sentence a term was found in, or
+    /// what the notes say about a character.
+    #[serde(default)]
+    pub context: String,
 }
 
 impl GlossaryEntry {
@@ -89,7 +96,7 @@ pub fn parse_glossary(text: &str) -> Vec<GlossaryEntry> {
                 }
                 .to_string(),
                 gender,
-                edited: false,
+                ..GlossaryEntry::default()
             })
         })
         .collect()
@@ -203,6 +210,8 @@ pub fn glossary_update(
                 translation: translation.to_string(),
                 gender: character.gender,
                 edited: false,
+                unchecked: true,
+                context: character.notes.last().cloned().unwrap_or_default(),
             });
         } else {
             update.to_translate.push(NameToTranslate {
@@ -307,6 +316,8 @@ pub fn parse_name_translations(
             translation: translation.to_string(),
             gender: asked.gender,
             edited: false,
+            unchecked: true,
+            context: asked.note.clone(),
         });
     }
     entries
@@ -318,6 +329,9 @@ pub const TERMS_PER_PART: usize = 8;
 
 /// At most this many new terms join the glossary from one chapter, however long it is.
 pub const TERMS_PER_CHAPTER: usize = 24;
+
+/// How much of the sentence a term was found in is kept to check it by.
+const CONTEXT_CHARS: usize = 200;
 
 /// How much text one terms prompt reads; longer chapters go in parts (see `split_chapter`).
 const TERMS_TEXT_CHARS: usize = 20_000;
@@ -419,11 +433,18 @@ pub fn parse_terms(
         {
             continue;
         }
+        let context = chapter_text
+            .lines()
+            .find(|line| mentions(line, &term))
+            .map(|line| shorten(line, CONTEXT_CHARS))
+            .unwrap_or_default();
         entries.push(GlossaryEntry {
             term,
             translation,
             gender: Gender::Unknown,
             edited: false,
+            unchecked: true,
+            context,
         });
         if entries.len() == TERMS_PER_PART {
             break;
@@ -1223,6 +1244,7 @@ mod tests {
             translation: translation.into(),
             gender,
             edited,
+            ..GlossaryEntry::default()
         }
     }
 
@@ -1311,12 +1333,19 @@ Magus = Mage (rank)",
             entry("德林", "", Gender::Unknown, true),
         ];
         let update = glossary_update(&characters, &glossary, "en");
+        // New names wait for the reader to check them, with what the notes say; a gender learned
+        // for an entry already there doesn't make it new.
+        let added = |term: &str, name: &str| GlossaryEntry {
+            unchecked: true,
+            context: format!("{name} note"),
+            ..entry(term, name, Gender::Male, false)
+        };
         assert_eq!(
             update.ready,
             [
-                entry("林雷", "Lin Lei", Gender::Male, false),
+                added("林雷", "Lin Lei"),
                 entry("迪莉娅", "Delia", Gender::Female, false),
-                entry("沃顿", "Wharton", Gender::Male, false),
+                added("沃顿", "Wharton"),
             ]
         );
         assert!(update.to_translate.is_empty());
@@ -1337,10 +1366,21 @@ Magus = Mage (rank)",
     fn latin_names_are_kept_as_they_are_in_latin_targets() {
         // An English novel into French: "Felt" stays a name, not "Senti".
         let update = glossary_update(&[character("Felt", "", Gender::Female)], &[], "fr");
-        assert_eq!(update.ready, [entry("Felt", "Felt", Gender::Female, false)]);
+        let added = |term: &str, translation: &str, gender: Gender, name: &str| GlossaryEntry {
+            unchecked: true,
+            context: format!("{name} note"),
+            ..entry(term, translation, gender, false)
+        };
+        assert_eq!(
+            update.ready,
+            [added("Felt", "Felt", Gender::Female, "Felt")]
+        );
         // Into Japanese, Chinese names are already written right.
         let update = glossary_update(&[character("Lin Lei", "林雷", Gender::Male)], &[], "ja");
-        assert_eq!(update.ready, [entry("林雷", "林雷", Gender::Male, false)]);
+        assert_eq!(
+            update.ready,
+            [added("林雷", "林雷", Gender::Male, "Lin Lei")]
+        );
     }
 
     #[test]
@@ -1360,7 +1400,12 @@ Magus = Mage (rank)",
         let reply = "Here are the names:\n- 林雷 = لين لي\n**迪莉娅** = Delia\n希尔曼 = 希尔曼\n沃顿 = وارتون";
         let entries = parse_name_translations(reply, &names, "ar");
         // Delia came back in Latin letters, Hillman untranslated, Wharton wasn't asked.
-        assert_eq!(entries, [entry("林雷", "لين لي", Gender::Male, false)]);
+        let expected = GlossaryEntry {
+            unchecked: true,
+            context: "Lin Lei note".into(),
+            ..entry("林雷", "لين لي", Gender::Male, false)
+        };
+        assert_eq!(entries, [expected]);
     }
 
     #[test]
@@ -1728,7 +1773,11 @@ Magus = Mage (rank)",
         );
         assert!(terms
             .iter()
-            .all(|e| e.gender == Gender::Unknown && !e.edited));
+            .all(|e| e.gender == Gender::Unknown && !e.edited && e.unchecked));
+        assert_eq!(
+            terms[1].context,
+            "Felt called him \"employer\" again. The loot cellar stood in the slums of Lugunica. 王都 was far."
+        );
 
         // Chinese terms are found without spaces around them.
         let terms = parse_terms("王都 = العاصمة الملكية", chapter, &[], &[], "ar");
@@ -1757,5 +1806,29 @@ Magus = Mage (rank)",
         assert!(mentions("林雷点了点头。", "林雷"));
         assert!(mentions("قال لفيلت", "فيلت"));
         assert!(!mentions("anything", "  "));
+    }
+
+    #[test]
+    fn added_names_carry_their_note_and_editing_one_checks_it() {
+        let characters = [noted("Felt", "", Gender::Female, "A young thief.")];
+        let update = glossary_update(&characters, &[], "fr");
+        assert_eq!(update.ready.len(), 1);
+        assert!(update.ready[0].unchecked);
+        assert_eq!(update.ready[0].context, "A young thief.");
+
+        let names = [NameToTranslate {
+            term: "Felt".into(),
+            name: "Felt".into(),
+            gender: Gender::Female,
+            note: "A young thief.".into(),
+        }];
+        let entries = parse_name_translations("Felt = فيلت", &names, "ar");
+        assert!(entries[0].unchecked);
+        assert_eq!(entries[0].context, "A young thief.");
+
+        // The reader changing an added entry in the editor has checked it.
+        let edits = glossary_edits(&update.ready, "Felt = Phelte (she)");
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].edited && !edits[0].unchecked);
     }
 }

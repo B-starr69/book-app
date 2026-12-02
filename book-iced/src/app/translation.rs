@@ -202,6 +202,10 @@ pub enum TranslationMessage {
     GlossarySaved,
     FillGlossary,
     GlossaryFilled((String, String, String), Result<usize, String>),
+    /// The reader looked at entries the assistant added and they're right.
+    CheckGlossary(Vec<String>),
+    /// The reader removed an entry the assistant added; it isn't added again.
+    RemoveGlossaryTerm(String),
     DownloadNllb(&'static NllbModel),
     NllbProgress(u64, u64),
     NllbDownloaded(Result<(), String>),
@@ -639,6 +643,113 @@ impl MyApp {
         )
     }
 
+    /// Runs `change` on the open glossary's database rows, then reloads the glossary.
+    fn change_glossary<F, Fut>(&mut self, change: F) -> Task<Message>
+    where
+        F: FnOnce(Arc<book_core::Database>, (String, String, String)) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (Some(key), Some(db)) = (
+            self.translation.glossary_book.clone(),
+            self.database.clone(),
+        ) else {
+            return Task::none();
+        };
+        Task::perform(change(db, key), |_| {
+            Message::Translation(TranslationMessage::GlossarySaved)
+        })
+    }
+
+    /// Entries the assistant added that the reader hasn't checked yet.
+    fn unchecked_glossary(&self) -> Vec<&GlossaryEntry> {
+        self.translation
+            .glossary_stored
+            .iter()
+            .filter(|e| e.unchecked && e.is_used())
+            .collect()
+    }
+
+    /// The first few entries waiting to be checked, each with where it came from, and buttons to
+    /// accept or remove it. Hidden while the reader edits the glossary text, so the two can't
+    /// disagree.
+    fn render_unchecked_glossary(&self) -> Option<Element<'_, Message>> {
+        const SHOWN: usize = 3;
+        let unchecked = self.unchecked_glossary();
+        if unchecked.is_empty() || self.translation.glossary_dirty {
+            return None;
+        }
+        let mut list = column![
+            row![
+                text(format!(
+                    "New in the glossary: check these ({})",
+                    unchecked.len()
+                ))
+                .size(12)
+                .color(theme::STAR_AMBER),
+                space_fill_x(),
+                secondary_button(
+                    "All look right",
+                    Message::Translation(TranslationMessage::CheckGlossary(
+                        unchecked.iter().map(|e| e.term.clone()).collect(),
+                    )),
+                ),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+        for entry in unchecked.iter().take(SHOWN) {
+            let mut item = column![
+                text(format!("{} = {}", entry.term, entry.translation))
+                    .size(12)
+                    .color(theme::TEXT_SLATE_50),
+            ]
+            .spacing(2);
+            if !entry.context.is_empty() {
+                item = item.push(
+                    text(format!("“{}”", entry.context))
+                        .size(11)
+                        .color(theme::TEXT_SLATE_500),
+                );
+            }
+            list = list.push(
+                row![
+                    item.width(Length::Fill),
+                    secondary_button(
+                        "Looks right",
+                        Message::Translation(TranslationMessage::CheckGlossary(vec![
+                            entry.term.clone(),
+                        ])),
+                    ),
+                    secondary_button(
+                        "Remove",
+                        Message::Translation(TranslationMessage::RemoveGlossaryTerm(
+                            entry.term.clone(),
+                        )),
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        if unchecked.len() > SHOWN {
+            list = list.push(
+                text(format!(
+                    "{} more after these. To change one, edit its line below.",
+                    unchecked.len() - SHOWN
+                ))
+                .size(11)
+                .color(theme::TEXT_SLATE_500),
+            );
+        } else {
+            list = list.push(
+                text("To change one, edit its line below.")
+                    .size(11)
+                    .color(theme::TEXT_SLATE_500),
+            );
+        }
+        Some(list.into())
+    }
+
     pub(super) fn update_translation(&mut self, message: TranslationMessage) -> Task<Message> {
         match message {
             TranslationMessage::SettingsLoaded {
@@ -858,6 +969,26 @@ impl MyApp {
                 self.load_glossary()
             }
             TranslationMessage::FillGlossary => self.fill_glossary(),
+            TranslationMessage::CheckGlossary(terms) => {
+                self.change_glossary(|db, (source, book, language)| async move {
+                    let _ = db
+                        .check_glossary_terms(&source, &book, &language, &terms)
+                        .await;
+                })
+            }
+            TranslationMessage::RemoveGlossaryTerm(term) => {
+                // Like deleting its line in the editor: the reader's choice, kept for good.
+                let removed = GlossaryEntry {
+                    term,
+                    edited: true,
+                    ..GlossaryEntry::default()
+                };
+                self.change_glossary(|db, (source, book, language)| async move {
+                    let _ = db
+                        .save_glossary_entries(&source, &book, &language, &[removed])
+                        .await;
+                })
+            }
             TranslationMessage::GlossaryFilled(key, result) => {
                 self.translation.glossary_filling = false;
                 self.translation.glossary_status = Some(match result {
@@ -1217,10 +1348,12 @@ impl MyApp {
             text("Names and terms to translate the same way in every chapter of this book.")
                 .size(11)
                 .color(theme::TEXT_SLATE_500),
-            glossary_editor,
-            glossary_actions,
         ]
         .spacing(4);
+        if let Some(unchecked) = self.render_unchecked_glossary() {
+            glossary = glossary.push(unchecked);
+        }
+        glossary = glossary.push(glossary_editor).push(glossary_actions);
         if let Some(status) = &state.glossary_status {
             glossary = glossary.push(text(status).size(11).color(theme::TEXT_SLATE_400));
         }
@@ -2279,6 +2412,47 @@ mod tests {
         app.ai.cloud.model = "some-model".into();
         // Whether or not an NLLB model is downloaded here, a cloud assistant doesn't need one.
         assert_eq!(app.translation_blocker(), None);
+    }
+
+    #[test]
+    fn entries_the_assistant_added_wait_to_be_checked_unless_the_reader_is_editing() {
+        let mut app = reading_app();
+        let added = |term: &str, translation: &str| GlossaryEntry {
+            term: term.into(),
+            translation: translation.into(),
+            unchecked: true,
+            context: format!("A line with {term}."),
+            ..GlossaryEntry::default()
+        };
+        app.translation.glossary_stored = vec![
+            added("od", "الأود"),
+            // Removed by the reader: nothing to check.
+            GlossaryEntry {
+                term: "slum".into(),
+                edited: true,
+                unchecked: true,
+                ..GlossaryEntry::default()
+            },
+            GlossaryEntry {
+                term: "Felt".into(),
+                translation: "فيلت".into(),
+                ..GlossaryEntry::default()
+            },
+        ];
+        let terms: Vec<&str> = app
+            .unchecked_glossary()
+            .iter()
+            .map(|e| e.term.as_str())
+            .collect();
+        assert_eq!(terms, ["od"]);
+        assert!(app.render_unchecked_glossary().is_some());
+
+        app.translation.glossary_dirty = true;
+        assert!(app.render_unchecked_glossary().is_none());
+
+        app.translation.glossary_dirty = false;
+        app.translation.glossary_stored[0].unchecked = false;
+        assert!(app.render_unchecked_glossary().is_none());
     }
 
     #[test]
