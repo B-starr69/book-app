@@ -336,7 +336,7 @@ pub fn terms_prompt(
         .iter()
         .map(|e| e.term.as_str())
         .chain(characters.iter().map(|c| c.spelling_in_text()))
-        .filter(|term| chapter_text.contains(term))
+        .filter(|term| mentions(chapter_text, term))
         .collect();
     let known = if known.is_empty() {
         String::new()
@@ -404,10 +404,7 @@ pub fn parse_terms(
             .trim_matches(['*', '"', '\'', '“', '”', ' '])
             .to_string();
         let translation = bare_name(line.translation.trim_matches(['*', '"', '“', '”', ' ']));
-        let in_text = match main_script(&term) {
-            Some(Script::Han | Script::Kana) => chapter_text.contains(&term),
-            _ => mentions_word(chapter_text, &term),
-        };
+        let in_text = mentions(chapter_text, &term);
         // An echo of a term in another script fails `writes_like`, so needs no check of its own.
         if term.is_empty()
             || !in_text
@@ -500,7 +497,7 @@ pub fn translation_prompt(
     };
     let used: Vec<&GlossaryEntry> = glossary
         .iter()
-        .filter(|e| e.is_used() && batch.iter().any(|(_, text)| text.contains(&e.term)))
+        .filter(|e| e.is_used() && batch.iter().any(|(_, text)| mentions(text, &e.term)))
         .collect();
     if !used.is_empty() {
         user.push_str("Always translate these terms exactly like this:\n");
@@ -674,13 +671,63 @@ fn short_forms<'a>(name: &'a str, known: &[&str]) -> Vec<&'a str> {
         .collect()
 }
 
-/// Whether `text` has `word` as a whole word, not inside a longer one.
-fn mentions_word(text: &str, word: &str) -> bool {
-    text.match_indices(word).any(|(at, _)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + word.len()..].chars().next();
-        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+/// Whether `text` mentions `term`, a name or glossary term, the way any language may write it:
+/// - Chinese, Japanese and Thai have no spaces between words, and Arabic and Hebrew join
+///   prefixes like "the" and "and" to them: the term just has to be in the text.
+/// - Elsewhere it has to be there as whole words, each allowed the small changes a word takes
+///   in a sentence: any case, except that a capitalized term (a name) stays capitalized, so
+///   "Felt" isn't the verb "felt"; and for words over three letters a changed last letter and up
+///   to two more ("slum" in "slums", "Москва" in "Москве"). Korean words also take particles
+///   ("수바루" in "수바루는").
+fn mentions(text: &str, term: &str) -> bool {
+    let term = term.trim();
+    if term.is_empty() {
+        return false;
+    }
+    let script = main_script(term);
+    if matches!(
+        script,
+        Some(Script::Han | Script::Kana | Script::Thai | Script::Arabic | Script::Hebrew)
+    ) {
+        return text.contains(term);
+    }
+    let wanted = word_spans(term);
+    if wanted.is_empty() {
+        return text.contains(term);
+    }
+    let hangul = script == Some(Script::Hangul);
+    let found = word_spans(text);
+    found.windows(wanted.len()).any(|window| {
+        window
+            .iter()
+            .zip(&wanted)
+            .all(|(found, wanted)| word_matches(found, wanted, hangul))
     })
+}
+
+/// The words of `text`, split at anything that isn't a letter or digit.
+fn word_spans(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Whether `found` in a text is `wanted` as a sentence may write it; see `mentions`.
+fn word_matches(found: &str, wanted: &str, hangul: bool) -> bool {
+    let capital = |w: &str| w.chars().next().is_some_and(char::is_uppercase);
+    if capital(wanted) && !capital(found) {
+        return false;
+    }
+    let (found, wanted) = (found.to_lowercase(), wanted.to_lowercase());
+    let (found_len, wanted_len) = (found.chars().count(), wanted.chars().count());
+    if hangul {
+        return found.starts_with(&wanted) && found_len <= wanted_len + 3;
+    }
+    if wanted_len <= 3 {
+        return found == wanted;
+    }
+    let stem_end = wanted.char_indices().last().map_or(0, |(at, _)| at);
+    found.starts_with(&wanted[..stem_end]) && found_len <= wanted_len + 2
 }
 
 /// The story context sent ahead of a batch: summary, the batch's characters, its names and the
@@ -694,11 +741,10 @@ fn story_context(
     size: BatchSize,
 ) -> String {
     let in_batch = |needle: &str| {
-        !needle.is_empty()
-            && sources
-                .iter()
-                .chain(drafts)
-                .any(|text| text.contains(needle))
+        sources
+            .iter()
+            .chain(drafts)
+            .any(|text| mentions(text, needle))
     };
     let mut budget = size.context_chars();
     let take = |text: String, budget: &mut usize| -> Option<String> {
@@ -727,13 +773,13 @@ fn story_context(
     let short_form = |name: &str| -> Option<String> {
         short_forms(name, &known)
             .into_iter()
-            .find(|word| sources.iter().any(|text| mentions_word(text, word)))
+            .find(|word| sources.iter().any(|text| mentions(text, word)))
             .map(str::to_string)
     };
 
     let mut names = Vec::new();
     for entry in context.glossary.iter().filter(|e| e.is_used()) {
-        let line = if sources.iter().any(|text| text.contains(&entry.term)) {
+        let line = if sources.iter().any(|text| mentions(text, &entry.term)) {
             format!("- {} → {}\n", entry.term, entry.translation)
         } else if let Some(short) = short_form(&entry.term) {
             format!("- {short} = {} → {}\n", entry.term, entry.translation)
@@ -1670,11 +1716,15 @@ Magus = Mage (rank)",
             .iter()
             .map(|e| (e.term.as_str(), e.translation.as_str()))
             .collect();
-        // Known terms and names, words not in the chapter ("slum" is only part of "slums",
-        // "dragon" isn't there), and Latin letters for Arabic are all left out.
+        // Known terms and names, words not in the chapter ("dragon"), and Latin letters for
+        // Arabic are all left out; "slum" is in "slums".
         assert_eq!(
             pairs,
-            [("employer", "صاحب العمل"), ("loot cellar", "قبو الغنائم")]
+            [
+                ("employer", "صاحب العمل"),
+                ("loot cellar", "قبو الغنائم"),
+                ("slum", "الأحياء الفقيرة")
+            ]
         );
         assert!(terms
             .iter()
@@ -1683,5 +1733,29 @@ Magus = Mage (rank)",
         // Chinese terms are found without spaces around them.
         let terms = parse_terms("王都 = العاصمة الملكية", chapter, &[], &[], "ar");
         assert_eq!(terms.len(), 1);
+    }
+
+    #[test]
+    fn names_and_terms_are_found_however_a_sentence_writes_them() {
+        // Case: a lowercase term starting a sentence, but a name never as an ordinary word.
+        assert!(mentions("Employer, wait!", "employer"));
+        assert!(!mentions("She felt cold.", "Felt"));
+        assert!(mentions("FELT shouted.", "Felt"));
+        // Endings, in English and in Russian, and whole words only.
+        assert!(mentions("The slums were quiet.", "slum"));
+        assert!(mentions("Они вернулись в Москве.", "Москва"));
+        assert!(mentions("Subaru's tracksuit", "Subaru"));
+        assert!(!mentions("Rome is far.", "Rom"));
+        assert!(!mentions("a magician", "magic"));
+        assert!(!mentions("Lin Leigh", "Lin Lei"));
+        // Several words, across a hyphen.
+        assert!(mentions("Two half-elves and a half-elf.", "half-elf"));
+        assert!(mentions("down in the loot cellars", "loot cellar"));
+        assert!(!mentions("the loot was in the cellar", "loot cellar"));
+        // Korean particles; no spaces in Chinese; Arabic prefixes.
+        assert!(mentions("수바루는 웃었다.", "수바루"));
+        assert!(mentions("林雷点了点头。", "林雷"));
+        assert!(mentions("قال لفيلت", "فيلت"));
+        assert!(!mentions("anything", "  "));
     }
 }
