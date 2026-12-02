@@ -1690,15 +1690,27 @@ impl TranslationJob {
         }
         self.stage(tx, Stage::Glossary);
         let (source, book, _, to) = &self.key;
-        let prompt = translate::terms_prompt(&self.chapter_text, &glossary, characters, to);
-        let reply = match generate_text(self.engine.clone(), prompt, self.cancel.clone()).await {
-            Ok(reply) => reply,
-            Err(error) if error.contains(&book_core::ai::Cancelled.to_string()) => {
-                return Err(error);
+        // Long chapters go part by part; each part knows the terms the ones before it found.
+        let mut known = glossary.clone();
+        let mut terms: Vec<GlossaryEntry> = Vec::new();
+        for part in book_core::ai::prompts::split_chapter(&self.chapter_text) {
+            if terms.len() >= translate::TERMS_PER_CHAPTER {
+                break;
             }
-            Err(_) => return Ok(glossary),
-        };
-        let terms = translate::parse_terms(&reply, &self.chapter_text, &glossary, characters, to);
+            let prompt = translate::terms_prompt(part, &known, characters, to);
+            let reply = match generate_text(self.engine.clone(), prompt, self.cancel.clone()).await
+            {
+                Ok(reply) => reply,
+                Err(error) if error.contains(&book_core::ai::Cancelled.to_string()) => {
+                    return Err(error);
+                }
+                Err(_) => break,
+            };
+            let found = translate::parse_terms(&reply, part, &known, characters, to);
+            known.extend(found.iter().cloned());
+            terms.extend(found);
+        }
+        terms.truncate(translate::TERMS_PER_CHAPTER);
         if terms.is_empty() {
             return Ok(glossary);
         }

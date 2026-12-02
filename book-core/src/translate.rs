@@ -312,11 +312,14 @@ pub fn parse_name_translations(
     entries
 }
 
-/// At most this many new terms join the glossary from one chapter, so it stays a list of what
+/// How many new terms one request may add: few enough that the glossary stays a list of what
 /// really recurs.
-pub const TERMS_PER_CHAPTER: usize = 12;
+pub const TERMS_PER_PART: usize = 8;
 
-/// How much of a chapter the terms prompt reads.
+/// At most this many new terms join the glossary from one chapter, however long it is.
+pub const TERMS_PER_CHAPTER: usize = 24;
+
+/// How much text one terms prompt reads; longer chapters go in parts (see `split_chapter`).
 const TERMS_TEXT_CHARS: usize = 20_000;
 
 /// Asks for the chapter's recurring terms that aren't people's names (places, ranks, invented
@@ -349,16 +352,19 @@ pub fn terms_prompt(
              special terms are translated the same way in every chapter."
         ),
         user: format!(
-            "List up to {TERMS_PER_CHAPTER} terms from the chapter below that a translator must \
-             write the same way every time: places, organizations, ranks and titles, skills and \
-             techniques, creatures, invented words, and set ways characters address each other. \
-             Leave out people's names and ordinary words.\n{known}\n\
+            "List up to {TERMS_PER_PART} terms from the chapter below that belong to this \
+             story's world and that a translator must write the same way every time: names of \
+             places, countries, organizations and races, ranks and titles, kinds of magic, \
+             skills and techniques, creatures, invented words, and set ways characters address \
+             each other. Leave out people's names. Leave out everyday words a dictionary \
+             translates well, even important ones, such as magic, badge, slum, coin or \
+             commoner. Fewer terms are better than ordinary ones.\n{known}\n\
              Reply with one line per term in exactly this form, and nothing else:\n\
              <term exactly as the chapter writes it> = <term in {target}>\n\
              If there are none, reply NONE.\n\n<chapter>\n{}\n</chapter>",
             shorten_keeping_lines(chapter_text, TERMS_TEXT_CHARS)
         ),
-        max_tokens: 40 * TERMS_PER_CHAPTER + 32,
+        max_tokens: 40 * TERMS_PER_PART + 32,
     }
 }
 
@@ -422,7 +428,7 @@ pub fn parse_terms(
             gender: Gender::Unknown,
             edited: false,
         });
-        if entries.len() == TERMS_PER_CHAPTER {
+        if entries.len() == TERMS_PER_PART {
             break;
         }
     }
