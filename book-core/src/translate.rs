@@ -512,12 +512,26 @@ fn shorten(text: &str, limit: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
-fn gender_mark(gender: Gender) -> &'static str {
+/// A character's gender as the prompts state it: in words after the name, not as "(she)", which
+/// models copy into the translation.
+fn gender_note(gender: Gender) -> &'static str {
     match gender {
-        Gender::Male => " (he)",
-        Gender::Female => " (she)",
+        Gender::Male => " male.",
+        Gender::Female => " female.",
         Gender::Unknown => "",
     }
+}
+
+/// Told to every translation prompt that carries story context.
+const NOTES_ARE_NOT_TEXT: &str = "The story notes are only for you to get things right; never \
+     copy them, or any gender words from them, into the translation.";
+
+/// Removes gender notes a model copied from the prompt into a translation, like "Elsa (she)".
+fn without_notes(text: &str) -> String {
+    static NOTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\s*[(（]\s*(?:she|he|her|him|female|male)\s*[)）]").unwrap()
+    });
+    NOTE.replace_all(text, "").trim().to_string()
 }
 
 /// The story context sent ahead of a batch: summary, the batch's characters, its names and the
@@ -551,12 +565,7 @@ fn story_context(
         if !sources.iter().any(|text| text.contains(&entry.term)) {
             continue;
         }
-        let line = format!(
-            "- {} → {}{}\n",
-            entry.term,
-            entry.translation,
-            gender_mark(entry.gender)
-        );
+        let line = format!("- {} → {}\n", entry.term, entry.translation);
         names.extend(take(line, &mut budget));
     }
 
@@ -576,10 +585,10 @@ fn story_context(
         }
         let note = character.notes.last().map(|n| shorten(n, NOTE_CHARS));
         let line = format!(
-            "- {}{}{}\n",
+            "- {}:{}{}\n",
             translated.unwrap_or(character.name.trim()),
-            gender_mark(character.gender),
-            note.map(|n| format!(": {n}")).unwrap_or_default()
+            gender_note(character.gender),
+            note.map(|n| format!(" {n}")).unwrap_or_default()
         );
         characters.extend(take(line, &mut budget));
     }
@@ -640,6 +649,7 @@ pub fn context_translation_prompt(
          numbers, one translated paragraph per number, in the form \"[1] translation\", and \
          nothing else."
     );
+    let system = format!("{system}\n{NOTES_ARE_NOT_TEXT}");
     let sources: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
     let mut user = story_context(&sources, &[], context, size);
     user.push_str(&format!("Translate these paragraphs into {target}.\n"));
@@ -656,6 +666,22 @@ pub fn context_translation_prompt(
         user,
         max_tokens: (source_chars * 2 + 64 * batch.len()).clamp(256, 4096),
     }
+}
+
+/// Maps a reply to `context_translation_prompt` back to block indexes, keeping the paragraphs
+/// that came back in the target language, without notes copied from the prompt. Paragraphs
+/// missing from the reply are left out, to be asked again.
+pub fn parse_direct(reply: &str, batch: &[(usize, String)], to: &str) -> HashMap<usize, String> {
+    let mut parsed = parse_translation(reply, batch);
+    parsed.retain(|index, text| {
+        *text = without_notes(text);
+        !text.is_empty()
+            && batch
+                .iter()
+                .find(|(i, _)| i == index)
+                .is_some_and(|(_, source)| looks_translated(source, text, to))
+    });
+    parsed
 }
 
 /// The prompt that turns a batch of machine drafts into finished translation, using the story's
@@ -682,6 +708,7 @@ pub fn cleanup_prompt(
          Reply with exactly the same numbers, one finished paragraph per number, in the form \
          \"[1] translation\", and nothing else."
     );
+    let system = format!("{system}\n{NOTES_ARE_NOT_TEXT}");
 
     let sources: Vec<&str> = batch.iter().map(|p| p.source.as_str()).collect();
     let drafts: Vec<&str> = batch.iter().map(|p| p.draft.as_str()).collect();
@@ -777,7 +804,7 @@ pub fn parse_cleanup(reply: &str, batch: &[DraftParagraph], to: &str) -> Vec<Fin
         .map(|(i, paragraph)| {
             let cleaned = replies
                 .remove(&i)
-                .map(|text| ECHOED_LABEL.replace(&text, "").trim().to_string())
+                .map(|text| without_notes(&ECHOED_LABEL.replace(&text, "")))
                 .filter(|text| {
                     let len = text.chars().count();
                     let draft = paragraph.draft.chars().count();
@@ -1191,10 +1218,11 @@ Magus = Mage (rank)",
         };
         let prompt = cleanup_prompt(&batch, Some("zh"), "fr", &context, BatchSize::Local);
         let user = &prompt.user;
-        assert!(user.contains("- 林雷 → Linley (he)"));
-        assert!(user.contains("- 德林 → Doehring (he)"));
+        assert!(user.contains("- 林雷 → Linley\n"));
+        assert!(user.contains("- 德林 → Doehring\n"));
         assert!(!user.contains("沃顿"), "unused names stay out");
-        assert!(user.contains("- Linley (he): A young mage."));
+        assert!(user.contains("- Linley: male. A young mage."));
+        assert!(!user.contains("(he)"), "models copy gender marks like this");
         assert!(!user.contains("Wharton"));
         assert!(!user.contains("Un."), "only the last few paragraphs");
         assert!(user.contains("Deux.\nTrois.\nQuatre."));
@@ -1367,5 +1395,25 @@ Magus = Mage (rank)",
         );
         assert!(direct.user.contains("[1] 林雷点了点头。"));
         assert!(!direct.user.contains("Draft:"));
+    }
+
+    #[test]
+    fn gender_notes_copied_into_a_translation_are_removed() {
+        assert_eq!(
+            without_notes("Elsa (she) haussa les sourcils, et Rom（he） sourit."),
+            "Elsa haussa les sourcils, et Rom sourit."
+        );
+        assert_eq!(
+            without_notes("Il a dit (enfin) oui."),
+            "Il a dit (enfin) oui."
+        );
+        let batch = paras(&["Felt smiled.", "Rom nodded."]);
+        let parsed = parse_direct(
+            "[1] Felt (she) sourit.\n[2] Rom (He) hocha la tête.",
+            &batch,
+            "fr",
+        );
+        assert_eq!(parsed[&0], "Felt sourit.");
+        assert_eq!(parsed[&2], "Rom hocha la tête.");
     }
 }

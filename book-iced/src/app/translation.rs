@@ -1,9 +1,10 @@
 //! Reader translation, in three steps: the reading assistant reads the open
 //! chapter for its characters and summary and keeps the book's glossary of
-//! names up to date; an offline NLLB model drafts each paragraph with those
-//! names locked in; and the assistant polishes the drafts with the story so
-//! far. Drafts show dimmed until polished; the result is cached per chapter
-//! and language.
+//! names up to date; then it translates with that story context. A cloud
+//! assistant translates directly. The small on-device one can't translate well
+//! on its own, so an offline NLLB model drafts each paragraph with the names
+//! locked in, and the assistant polishes the drafts (shown dimmed until then).
+//! The result is cached per chapter and language.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -36,6 +37,9 @@ const GLOSSARY_PREFIX: &str = "translation.glossary:";
 /// `pipeline:v1:<draft model>+<assistant>`. Earlier ones were translated without story context.
 const PIPELINE_V1: &str = "pipeline:v1:";
 
+/// The draft part of the engine id when the assistant translated without a draft.
+const DIRECT: &str = "direct";
+
 /// Whether a stored translation was made with story context.
 fn has_context(engine_id: &str) -> bool {
     engine_id.starts_with("pipeline:")
@@ -47,6 +51,7 @@ fn engine_label(engine_id: &str) -> String {
         .strip_prefix(PIPELINE_V1)
         .and_then(|rest| rest.split_once('+'))
     {
+        Some((DIRECT, assistant)) => assistant.to_string(),
         Some((draft, assistant)) => format!(
             "{} + {assistant}",
             nllb::model(draft).map_or(draft, |model| model.name)
@@ -529,10 +534,12 @@ impl MyApp {
         self.start_pipeline(key)
     }
 
-    /// Why a translation can't start: no reading assistant, or no draft model.
+    /// Why a translation can't start: no reading assistant, or, for the on-device one, no draft
+    /// model.
     fn translation_blocker(&self) -> Option<String> {
         self.missing_assistant().or_else(|| {
-            draft_model(nllb::MODELS).is_none().then(|| {
+            let needs_draft = self.ai.backend == AiBackend::Local;
+            (needs_draft && draft_model(nllb::MODELS).is_none()).then(|| {
                 format!(
                     "Download the offline draft model below first ({}).",
                     format_size(nllb::MODELS[0].size_bytes())
@@ -542,8 +549,18 @@ impl MyApp {
     }
 
     fn start_pipeline(&mut self, key: ChapterKey) -> Task<Message> {
-        let Some(model) = draft_model(nllb::MODELS) else {
-            return Task::none();
+        // Only the small on-device assistant needs a machine draft to work from.
+        let drafter = match self.ai.backend {
+            AiBackend::Cloud => None,
+            AiBackend::Local => {
+                let Some(model) = draft_model(nllb::MODELS) else {
+                    return Task::none();
+                };
+                Some(Drafter {
+                    engine: self.translation.nllb.clone(),
+                    model,
+                })
+            }
         };
         let engine = match self.translation_engine(AfterEngine::Translate) {
             Ok(engine) => engine,
@@ -553,7 +570,8 @@ impl MyApp {
             AiBackend::Local => BatchSize::Local,
             AiBackend::Cloud => BatchSize::Cloud,
         };
-        let engine_id = format!("{PIPELINE_V1}{}+{}", model.id, self.engine_id());
+        let draft_id = drafter.as_ref().map_or(DIRECT, |d| d.model.id);
+        let engine_id = format!("{PIPELINE_V1}{draft_id}+{}", self.engine_id());
         let story = self.translation_context();
         let Some((chapter, blocks)) = &self.active_chapter else {
             return Task::none();
@@ -590,8 +608,7 @@ impl MyApp {
         let job = TranslationJob {
             engine,
             size,
-            nllb: self.translation.nllb.clone(),
-            model,
+            drafter,
             db: self.database.clone(),
             from: self.translation.source_language.clone(),
             key: key.clone(),
@@ -1133,10 +1150,16 @@ impl MyApp {
             AiBackend::Local => format!("its on-device model, {}", self.ai.model().name),
             AiBackend::Cloud => format!("its cloud model, {}", self.ai.cloud.model),
         };
+        let how = match self.ai.backend {
+            AiBackend::Cloud => "then translates with the story so far",
+            AiBackend::Local => {
+                "then polishes a draft an offline model makes of every paragraph, with the story \
+                 so far"
+            }
+        };
         let engine_note = format!(
-            "The reading assistant ({assistant}) reads each chapter and keeps names consistent. \
-             An offline model drafts every paragraph, then the assistant polishes the drafts \
-             with the story so far. Change the assistant in Settings."
+            "The reading assistant ({assistant}) reads each chapter, keeps names consistent, \
+             {how}. Change the assistant in Settings."
         );
 
         let auto = toggler(self.book_is_auto())
@@ -1198,7 +1221,10 @@ impl MyApp {
             glossary = glossary.push(text(status).size(11).color(theme::TEXT_SLATE_400));
         }
         body = body.push(glossary);
-        body = body.push(self.render_nllb_models());
+        // Drafts are only made for the on-device assistant.
+        if self.ai.backend == AiBackend::Local {
+            body = body.push(self.render_nllb_models());
+        }
         body = body.push(text(engine_note).size(11).color(theme::TEXT_SLATE_500));
 
         let card = container(body)
@@ -1452,6 +1478,13 @@ async fn fill_glossary(
     Ok(saved)
 }
 
+/// The offline model that drafts paragraphs for the on-device assistant.
+#[derive(Clone)]
+struct Drafter {
+    engine: Arc<nllb::NllbEngine>,
+    model: &'static NllbModel,
+}
+
 /// The draft model: the largest of `models` that's downloaded.
 pub(super) fn draft_model(models: &'static [NllbModel]) -> Option<&'static NllbModel> {
     models
@@ -1475,9 +1508,8 @@ struct TranslationJob {
     /// The reading assistant, which reads the chapter and polishes the drafts.
     engine: Engine,
     size: BatchSize,
-    nllb: Arc<nllb::NllbEngine>,
-    /// The draft model.
-    model: &'static NllbModel,
+    /// Makes the drafts the on-device assistant polishes; a cloud one translates directly.
+    drafter: Option<Drafter>,
     db: Option<Arc<book_core::Database>>,
     from: Option<String>,
     key: ChapterKey,
@@ -1643,6 +1675,9 @@ impl TranslationJob {
         glossary: &[GlossaryEntry],
         tx: &UnboundedSender<TranslationMessage>,
     ) -> Result<(), String> {
+        let Some(drafter) = self.drafter.clone() else {
+            return self.translate_directly(story, glossary, tx).await;
+        };
         self.stage(tx, Stage::Translating);
         let to = self.key.3.clone();
         let paragraphs = std::mem::take(&mut self.paragraphs);
@@ -1658,7 +1693,8 @@ impl TranslationJob {
                 .or_else(|| detect_language(&texts.join(" ")).map(str::to_string))
                 .unwrap_or_else(|| "en".to_string());
             let translated = {
-                let (nllb, model, cancel) = (self.nllb.clone(), self.model, self.cancel.clone());
+                let (nllb, model) = (drafter.engine.clone(), drafter.model);
+                let cancel = self.cancel.clone();
                 let (glossary, from, to) = (glossary.to_vec(), from.clone(), to.clone());
                 tokio::task::spawn_blocking(move || {
                     nllb.translate(model, &texts, &glossary, &from, &to, &cancel)
@@ -1717,6 +1753,78 @@ impl TranslationJob {
             ));
         }
         Ok(())
+    }
+
+    /// The assistant translates each batch itself, with the story context. A paragraph a batch
+    /// reply skipped or left in the original is asked again on its own.
+    async fn translate_directly(
+        &mut self,
+        story: &ChapterStory,
+        glossary: &[GlossaryEntry],
+        tx: &UnboundedSender<TranslationMessage>,
+    ) -> Result<(), String> {
+        self.stage(tx, Stage::Translating);
+        let paragraphs = std::mem::take(&mut self.paragraphs);
+        let mut failed = 0;
+        for batch in translate::batches(&paragraphs, self.size) {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(book_core::ai::Cancelled.to_string());
+            }
+            let texts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
+            let from = self
+                .from
+                .clone()
+                .or_else(|| detect_language(&texts.join(" ")).map(str::to_string))
+                .unwrap_or_else(|| "en".to_string());
+            let mut done = self.translate_batch(&batch, story, glossary, &from).await?;
+            if batch.len() > 1 {
+                for paragraph in &batch {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = done.entry(paragraph.0)
+                    {
+                        let alone = std::slice::from_ref(paragraph);
+                        if let Some(text) = self
+                            .translate_batch(alone, story, glossary, &from)
+                            .await?
+                            .remove(&paragraph.0)
+                        {
+                            slot.insert(text);
+                        }
+                    }
+                }
+            }
+            failed += batch.len() - done.len();
+            self.record(done.into_iter().collect(), tx).await?;
+        }
+        if failed > 0 {
+            return Err(format!(
+                "{failed} paragraph{} couldn't be translated and show the original. Translate \
+                 again to retry.",
+                if failed == 1 { "" } else { "s" },
+            ));
+        }
+        Ok(())
+    }
+
+    /// One request to the assistant to translate `batch` with the story context.
+    async fn translate_batch(
+        &self,
+        batch: &[(usize, String)],
+        story: &ChapterStory,
+        glossary: &[GlossaryEntry],
+        from: &str,
+    ) -> Result<HashMap<usize, String>, String> {
+        let to = &self.key.3;
+        let previous = self.polished_before(batch[0].0);
+        let context = translate::CleanupContext {
+            summary: &story.summary,
+            previous: &previous,
+            characters: &story.characters,
+            glossary,
+        };
+        let prompt =
+            translate::context_translation_prompt(batch, Some(from), to, &context, self.size);
+        let reply = generate_text(self.engine.clone(), prompt, self.cancel.clone()).await?;
+        Ok(translate::parse_direct(&reply, batch, to))
     }
 
     /// One request to the assistant to polish `drafts`.
@@ -2064,6 +2172,12 @@ mod tests {
         assert!(has_context(&id));
         assert_eq!(engine_label(&id), "NLLB 600M + openai:gpt-5");
         assert_eq!(engine_label("qwen2.5-3b-instruct"), "qwen2.5-3b-instruct");
+        let direct = format!("{PIPELINE_V1}{DIRECT}+cloudflare:@cf/google/gemma-4-26b-a4b-it");
+        assert!(has_context(&direct));
+        assert_eq!(
+            engine_label(&direct),
+            "cloudflare:@cf/google/gemma-4-26b-a4b-it"
+        );
     }
 
     #[test]
@@ -2083,6 +2197,22 @@ mod tests {
         assert_eq!(app.translated_block(2), Some("Linley raised it."));
         let error = app.translation.error.clone().unwrap_or_default();
         assert!(error.starts_with("Cloud translation: "), "{error}");
+    }
+
+    #[test]
+    fn a_cloud_assistant_translates_without_a_draft_model() {
+        let mut app = reading_app();
+        app.ai.backend = AiBackend::Cloud;
+        app.ai.cloud.preset_id = book_core::ai::cloud::PRESETS
+            .iter()
+            .find(|p| p.base_url.is_empty())
+            .unwrap()
+            .id
+            .to_string();
+        app.ai.cloud.custom_base_url = "http://127.0.0.1:9/v1".into();
+        app.ai.cloud.model = "some-model".into();
+        // Whether or not an NLLB model is downloaded here, a cloud assistant doesn't need one.
+        assert_eq!(app.translation_blocker(), None);
     }
 
     /// The whole pipeline on the real models: the reading assistant reads the chapter, fills
@@ -2114,8 +2244,10 @@ mod tests {
         let job = TranslationJob {
             engine: Engine::Local(Arc::new(llm)),
             size: BatchSize::Local,
-            nllb: Arc::new(nllb::NllbEngine::new()),
-            model: draft_model(nllb::MODELS).expect("an NLLB model"),
+            drafter: Some(Drafter {
+                engine: Arc::new(nllb::NllbEngine::new()),
+                model: draft_model(nllb::MODELS).expect("an NLLB model"),
+            }),
             db: Some(db.clone()),
             from: Some("zh".into()),
             key: chapter_key.clone(),
@@ -2162,5 +2294,80 @@ mod tests {
         }
         assert_eq!(stored.done_count(), 3, "{stored:?}");
         assert!(glossary.iter().all(|e| !e.translation.contains('=')));
+    }
+
+    /// The cloud path on a real Workers AI model: the assistant reads the chapter, fills the
+    /// glossary and translates directly, with no draft. Needs `CF_ACCOUNT_ID` and `CF_API_TOKEN`;
+    /// run with `--ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_cloud_translates_a_chapter_directly() {
+        let account = std::env::var("CF_ACCOUNT_ID").expect("CF_ACCOUNT_ID");
+        let config = book_core::ai::cloud::CloudConfig {
+            base_url: format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1"),
+            model: "@cf/google/gemma-4-26b-a4b-it".into(),
+            api_key: Some(std::env::var("CF_API_TOKEN").expect("CF_API_TOKEN")),
+        };
+        let path = "cloud-live-test.db";
+        let db = temp_db(path).await;
+        let paragraphs: Vec<(usize, String)> = [
+            "Felt fixed on the bag with her eyes like a curious cat, as Rom wordlessly \
+             reprimanded her. Elsa placed her white fingers on top of the bag.",
+            "“I didn’t say anything. If you want to celebrate, then celebrate. As long as I get \
+             my money, I’m happy,” said Felt.",
+            "Rom took his giant callused hand and roughly patted Subaru on the head.",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (i, t.to_string()))
+        .collect();
+        let mut chapter_key = key();
+        chapter_key.3 = "ar".to_string();
+        let job = TranslationJob {
+            engine: Engine::Cloud(config),
+            size: BatchSize::Cloud,
+            drafter: None,
+            db: Some(db.clone()),
+            from: Some("en".into()),
+            key: chapter_key,
+            translation: ChapterTranslation::new(3, "pipeline:test"),
+            paragraphs: paragraphs.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            chapter_title: "Chapter 2".into(),
+            chapter_text: paragraphs
+                .iter()
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            notes_model_id: "test".into(),
+            story: StoryContext::default(),
+            glossary: Vec::new(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = job.run(tx).await;
+        let mut drafted = false;
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                TranslationMessage::NotesSaved { notes, .. } => eprintln!("notes: {notes:?}"),
+                TranslationMessage::Drafted(..) => drafted = true,
+                TranslationMessage::Progress(_, done) => eprintln!("translated: {done:?}"),
+                _ => {}
+            }
+        }
+        let glossary = db.get_glossary("local", "book", "ar").await.unwrap();
+        eprintln!("glossary: {}", translate::format_glossary(&glossary));
+        let stored = db
+            .get_translation("local", "book", "c1", "ar")
+            .await
+            .unwrap()
+            .unwrap();
+        drop(db);
+        let _ = std::fs::remove_file(path);
+        result.unwrap();
+        assert!(!drafted, "a cloud assistant translates without drafts");
+        assert_eq!(stored.done_count(), 3, "{stored:?}");
+        for text in stored.blocks.iter().flatten() {
+            assert!(!text.contains("(she)") && !text.contains("(he)"), "{text}");
+        }
     }
 }
