@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::ai::prompts::{Gender, MergedCharacter, Prompt};
+use crate::ai::prompts::{name_words, Gender, MergedCharacter, Prompt};
 use crate::tts::language_name;
 
 /// A chapter's translation into one language, as stored.
@@ -534,6 +534,32 @@ fn without_notes(text: &str) -> String {
     NOTE.replace_all(text, "").trim().to_string()
 }
 
+/// The parts of `name` that stand for it alone, as "Rom" for "Old Man Rom": words that identify
+/// someone and belong to no other name in `known`. A one-word name has none.
+fn short_forms<'a>(name: &'a str, known: &[&str]) -> Vec<&'a str> {
+    if name.split_whitespace().count() < 2 {
+        return Vec::new();
+    }
+    name_words(name)
+        .into_iter()
+        .filter(|word| {
+            !known
+                .iter()
+                .filter(|other| other.trim() != name.trim())
+                .any(|other| name_words(other).contains(word))
+        })
+        .collect()
+}
+
+/// Whether `text` has `word` as a whole word, not inside a longer one.
+fn mentions_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
 /// The story context sent ahead of a batch: summary, the batch's characters, its names and the
 /// paragraphs just before, filled by priority under a budget: the names first, then the
 /// characters, the paragraphs just before, and last the summary. `drafts` are any translations
@@ -560,12 +586,37 @@ fn story_context(
         })
     };
 
+    // Every name known, to tell which short forms point at only one of them.
+    let known: Vec<&str> = context
+        .glossary
+        .iter()
+        .filter(|e| e.is_used())
+        .map(|e| e.term.as_str())
+        .chain(context.characters.iter().map(|c| c.name.trim()))
+        .chain(
+            context
+                .characters
+                .iter()
+                .map(|c| c.spelling_in_text().trim()),
+        )
+        .collect();
+    // The short form of `name` the batch's source text uses, as "Rom" for "Old Man Rom".
+    let short_form = |name: &str| -> Option<String> {
+        short_forms(name, &known)
+            .into_iter()
+            .find(|word| sources.iter().any(|text| mentions_word(text, word)))
+            .map(str::to_string)
+    };
+
     let mut names = Vec::new();
     for entry in context.glossary.iter().filter(|e| e.is_used()) {
-        if !sources.iter().any(|text| text.contains(&entry.term)) {
+        let line = if sources.iter().any(|text| text.contains(&entry.term)) {
+            format!("- {} → {}\n", entry.term, entry.translation)
+        } else if let Some(short) = short_form(&entry.term) {
+            format!("- {short} = {} → {}\n", entry.term, entry.translation)
+        } else {
             continue;
-        }
-        let line = format!("- {} → {}\n", entry.term, entry.translation);
+        };
         names.extend(take(line, &mut budget));
     }
 
@@ -579,7 +630,9 @@ fn story_context(
             .map(|e| e.translation.as_str());
         let present = in_batch(spelled)
             || in_batch(character.name.trim())
-            || translated.is_some_and(&in_batch);
+            || translated.is_some_and(&in_batch)
+            || short_form(spelled).is_some()
+            || short_form(character.name.trim()).is_some();
         if !present {
             continue;
         }
@@ -616,7 +669,10 @@ fn story_context(
         user.push('\n');
     }
     if !names.is_empty() {
-        user.push_str("Always write these names exactly like this:\n");
+        user.push_str(
+            "Always write these names exactly like this (\"Rom = Old Man Rom\" means the text \
+             calls Old Man Rom just Rom; write that part of the name the same way):\n",
+        );
         user.extend(names);
         user.push('\n');
     }
@@ -1415,5 +1471,53 @@ Magus = Mage (rank)",
         );
         assert_eq!(parsed[&0], "Felt sourit.");
         assert_eq!(parsed[&2], "Rom hocha la tête.");
+    }
+
+    #[test]
+    fn a_short_form_in_the_text_brings_in_the_full_name() {
+        let glossary = parse_glossary("Old Man Rom = العجوز روم (he)\nRom Baker = روم الخباز");
+        let characters = [
+            noted(
+                "Old Man Rom",
+                "",
+                Gender::Male,
+                "A giant who runs a loot cellar.",
+            ),
+            noted("Felt Ashwood", "", Gender::Female, "A young thief."),
+        ];
+        let context = CleanupContext {
+            summary: "",
+            previous: &[],
+            characters: &characters,
+            glossary: &glossary,
+        };
+        // "Rom" belongs to two names, so it brings in neither; "Felt" names only one person.
+        let batch = paras(&["Felt glared at Rom.", "Rome is far."]);
+        let user =
+            context_translation_prompt(&batch, Some("en"), "ar", &context, BatchSize::Cloud).user;
+        assert!(!user.contains("Old Man Rom"), "{user}");
+        assert!(
+            user.contains("- Felt Ashwood: female. A young thief."),
+            "{user}"
+        );
+
+        let glossary = parse_glossary("Old Man Rom = العجوز روم (he)");
+        let context = CleanupContext {
+            glossary: &glossary,
+            ..context
+        };
+        let user =
+            context_translation_prompt(&batch, Some("en"), "ar", &context, BatchSize::Cloud).user;
+        assert!(
+            user.contains("- Rom = Old Man Rom → العجوز روم\n"),
+            "{user}"
+        );
+        assert!(user.contains("- العجوز روم: male."), "{user}");
+
+        // Only whole words count: "Rome" is not "Rom".
+        let batch = paras(&["Rome is far."]);
+        let user =
+            context_translation_prompt(&batch, Some("en"), "ar", &context, BatchSize::Cloud).user;
+        assert!(!user.contains("Old Man Rom"), "{user}");
     }
 }

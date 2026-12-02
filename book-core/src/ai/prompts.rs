@@ -817,7 +817,7 @@ const NOT_IDENTIFYING: &[&str] = &[
 ];
 
 /// The parts of a name that could refer to this person by themselves.
-fn name_words(name: &str) -> Vec<&str> {
+pub(crate) fn name_words(name: &str) -> Vec<&str> {
     name.split_whitespace()
         .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
         .filter(|w| w.chars().count() >= 3 && !NOT_IDENTIFYING.contains(&w.to_lowercase().as_str()))
