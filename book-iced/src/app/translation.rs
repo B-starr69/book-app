@@ -861,9 +861,9 @@ impl MyApp {
             TranslationMessage::GlossaryFilled(key, result) => {
                 self.translation.glossary_filling = false;
                 self.translation.glossary_status = Some(match result {
-                    Ok(0) => "No names could be added this time.".to_string(),
-                    Ok(1) => "Added or updated 1 name.".to_string(),
-                    Ok(n) => format!("Added or updated {n} names."),
+                    Ok(0) => "Nothing could be added to the glossary this time.".to_string(),
+                    Ok(1) => "Added or updated 1 glossary entry.".to_string(),
+                    Ok(n) => format!("Added or updated {n} glossary entries."),
                     Err(e) => e,
                 });
                 if self.translation.glossary_book.as_ref() == Some(&key) {
@@ -1085,7 +1085,9 @@ impl MyApp {
                     "Step 1 of 3: reading the chapter for context…".to_string()
                 }
                 Some(Stage::Reading(progress)) => format!("Step 1 of 3: {progress}…"),
-                Some(Stage::Glossary) => "Step 2 of 3: adding new names to the glossary…".into(),
+                Some(Stage::Glossary) => {
+                    "Step 2 of 3: adding new names and terms to the glossary…".into()
+                }
                 Some(Stage::Translating) => {
                     format!("Step 3 of 3: translating… {done} of {total} paragraphs")
                 }
@@ -1533,6 +1535,7 @@ impl TranslationJob {
     async fn run(mut self, tx: UnboundedSender<TranslationMessage>) -> Result<(), String> {
         let story = self.chapter_story(&tx).await?;
         let glossary = self.update_glossary(&story.characters, &tx).await?;
+        let glossary = self.learn_terms(&story.characters, glossary, &tx).await?;
         self.draft_and_polish(&story, &glossary, &tx).await
     }
 
@@ -1664,6 +1667,49 @@ impl TranslationJob {
         if saved > 0 {
             let _ = tx.send(TranslationMessage::GlossaryFilled(glossary_key, Ok(saved)));
         }
+        db.get_glossary(source, book, to)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Adds the chapter's recurring terms that aren't names (places, ranks, invented words) to
+    /// the glossary, so they read the same in every chapter. Only with a cloud assistant: the
+    /// small on-device one is too slow and unreliable for it. A failure here only means no new
+    /// terms; translation goes on.
+    async fn learn_terms(
+        &self,
+        characters: &[MergedCharacter],
+        glossary: Vec<GlossaryEntry>,
+        tx: &UnboundedSender<TranslationMessage>,
+    ) -> Result<Vec<GlossaryEntry>, String> {
+        let Some(db) = &self.db else {
+            return Ok(glossary);
+        };
+        if self.size != BatchSize::Cloud || self.chapter_text.trim().is_empty() {
+            return Ok(glossary);
+        }
+        self.stage(tx, Stage::Glossary);
+        let (source, book, _, to) = &self.key;
+        let prompt = translate::terms_prompt(&self.chapter_text, &glossary, characters, to);
+        let reply = match generate_text(self.engine.clone(), prompt, self.cancel.clone()).await {
+            Ok(reply) => reply,
+            Err(error) if error.contains(&book_core::ai::Cancelled.to_string()) => {
+                return Err(error);
+            }
+            Err(_) => return Ok(glossary),
+        };
+        let terms = translate::parse_terms(&reply, &self.chapter_text, &glossary, characters, to);
+        if terms.is_empty() {
+            return Ok(glossary);
+        }
+        db.save_glossary_entries(source, book, to, &terms)
+            .await
+            .map_err(|e| e.to_string())?;
+        let glossary_key = (source.clone(), book.clone(), to.clone());
+        let _ = tx.send(TranslationMessage::GlossaryFilled(
+            glossary_key,
+            Ok(terms.len()),
+        ));
         db.get_glossary(source, book, to)
             .await
             .map_err(|e| e.to_string())

@@ -312,6 +312,123 @@ pub fn parse_name_translations(
     entries
 }
 
+/// At most this many new terms join the glossary from one chapter, so it stays a list of what
+/// really recurs.
+pub const TERMS_PER_CHAPTER: usize = 12;
+
+/// How much of a chapter the terms prompt reads.
+const TERMS_TEXT_CHARS: usize = 20_000;
+
+/// Asks for the chapter's recurring terms that aren't people's names (places, ranks, invented
+/// words, forms of address) with their translation into `to`, leaving out what the glossary and
+/// the character list already have.
+pub fn terms_prompt(
+    chapter_text: &str,
+    glossary: &[GlossaryEntry],
+    characters: &[MergedCharacter],
+    to: &str,
+) -> Prompt {
+    let target = language_name(to);
+    let known: Vec<&str> = glossary
+        .iter()
+        .map(|e| e.term.as_str())
+        .chain(characters.iter().map(|c| c.spelling_in_text()))
+        .filter(|term| chapter_text.contains(term))
+        .collect();
+    let known = if known.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Leave out these, which are already known: {}.\n",
+            shorten(&known.join(", "), 1500)
+        )
+    };
+    Prompt {
+        system: format!(
+            "You are a literary translator into {target}, keeping a novel's glossary so that its \
+             special terms are translated the same way in every chapter."
+        ),
+        user: format!(
+            "List up to {TERMS_PER_CHAPTER} terms from the chapter below that a translator must \
+             write the same way every time: places, organizations, ranks and titles, skills and \
+             techniques, creatures, invented words, and set ways characters address each other. \
+             Leave out people's names and ordinary words.\n{known}\n\
+             Reply with one line per term in exactly this form, and nothing else:\n\
+             <term exactly as the chapter writes it> = <term in {target}>\n\
+             If there are none, reply NONE.\n\n<chapter>\n{}\n</chapter>",
+            shorten_keeping_lines(chapter_text, TERMS_TEXT_CHARS)
+        ),
+        max_tokens: 40 * TERMS_PER_CHAPTER + 32,
+    }
+}
+
+/// `text` cut to at most `limit` characters at a line break.
+fn shorten_keeping_lines(text: &str, limit: usize) -> &str {
+    match text.char_indices().nth(limit) {
+        None => text,
+        Some((end, _)) => {
+            let cut = &text[..end];
+            cut.rfind('\n').map_or(cut, |at| &cut[..at])
+        }
+    }
+}
+
+/// Reads the reply to `terms_prompt`: terms the chapter really has, as it writes them, that are
+/// new to the glossary, aren't characters, and came back in the target's script.
+pub fn parse_terms(
+    reply: &str,
+    chapter_text: &str,
+    glossary: &[GlossaryEntry],
+    characters: &[MergedCharacter],
+    to: &str,
+) -> Vec<GlossaryEntry> {
+    let known = |term: &str| {
+        let lower = term.to_lowercase();
+        glossary.iter().any(|e| e.term.to_lowercase() == lower)
+            || characters.iter().any(|c| {
+                c.name.trim().to_lowercase() == lower
+                    || c.spelling_in_text().trim().to_lowercase() == lower
+            })
+    };
+    let mut entries: Vec<GlossaryEntry> = Vec::new();
+    for line in parse_glossary(reply) {
+        let term = line
+            .term
+            .trim_start_matches(['-', '*', '•', ' '])
+            .trim_matches(['*', '"', '\'', '“', '”', ' '])
+            .to_string();
+        let translation = bare_name(line.translation.trim_matches(['*', '"', '“', '”', ' ']));
+        let in_text = match main_script(&term) {
+            Some(Script::Han | Script::Kana) => chapter_text.contains(&term),
+            _ => mentions_word(chapter_text, &term),
+        };
+        // An echo of a term in another script fails `writes_like`, so needs no check of its own.
+        if term.is_empty()
+            || !in_text
+            || translation.is_empty()
+            || term.chars().count() > 40
+            || term.split_whitespace().count() > 5
+            || !writes_like(&translation, to)
+            || known(&term)
+            || entries
+                .iter()
+                .any(|e| e.term.to_lowercase() == term.to_lowercase())
+        {
+            continue;
+        }
+        entries.push(GlossaryEntry {
+            term,
+            translation,
+            gender: Gender::Unknown,
+            edited: false,
+        });
+        if entries.len() == TERMS_PER_CHAPTER {
+            break;
+        }
+    }
+    entries
+}
+
 /// How much source text one request carries. Small local models lose track of
 /// numbering in long batches; cloud models handle far more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1519,5 +1636,46 @@ Magus = Mage (rank)",
         let user =
             context_translation_prompt(&batch, Some("en"), "ar", &context, BatchSize::Cloud).user;
         assert!(!user.contains("Old Man Rom"), "{user}");
+    }
+
+    #[test]
+    fn terms_come_back_new_real_and_in_the_targets_letters() {
+        let chapter = "Felt called him \"employer\" again. The loot cellar stood in the slums \
+                       of Lugunica. 王都 was far.";
+        let glossary = parse_glossary("Lugunica = لوغونيكا");
+        let characters = [noted("Felt", "", Gender::Female, "A thief.")];
+        let prompt = terms_prompt(chapter, &glossary, &characters, "ar");
+        assert!(
+            prompt.user.contains("already known: Lugunica, Felt."),
+            "{}",
+            prompt.user
+        );
+
+        let reply = "- **employer** = صاحب العمل\n\
+                     loot cellar = قبو الغنائم (place)\n\
+                     Lugunica = لوغونيكا\n\
+                     Felt = فيلت\n\
+                     slum = الأحياء الفقيرة\n\
+                     dragon = تنين\n\
+                     cellar = Cellar\n\
+                     NONE";
+        let terms = parse_terms(reply, chapter, &glossary, &characters, "ar");
+        let pairs: Vec<(&str, &str)> = terms
+            .iter()
+            .map(|e| (e.term.as_str(), e.translation.as_str()))
+            .collect();
+        // Known terms and names, words not in the chapter ("slum" is only part of "slums",
+        // "dragon" isn't there), and Latin letters for Arabic are all left out.
+        assert_eq!(
+            pairs,
+            [("employer", "صاحب العمل"), ("loot cellar", "قبو الغنائم")]
+        );
+        assert!(terms
+            .iter()
+            .all(|e| e.gender == Gender::Unknown && !e.edited));
+
+        // Chinese terms are found without spaces around them.
+        let terms = parse_terms("王都 = العاصمة الملكية", chapter, &[], &[], "ar");
+        assert_eq!(terms.len(), 1);
     }
 }
