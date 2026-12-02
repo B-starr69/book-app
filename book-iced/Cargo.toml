@@ -5,8 +5,7 @@ edition = "2024"
 
 [dependencies]
 iced = { version = "0.14.0", features = ["image", "tokio"] }
-# Offline translation (NLLB through CTranslate2) drafts every translation, so it is always on.
-book-core = { path = "../book-core", default-features = false, features = ["local-mt"] }
+book-core = { path = "../book-core", default-features = false }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync"] }
 
 anyhow = "1.0"
@@ -26,3 +25,6 @@ default = ["vulkan", "local-tts"]
 local-tts = ["book-core/local-tts"]
 # GPU offload for the reading assistant (needs vulkan-loader-devel, vulkan-headers, glslc).
 vulkan = ["book-core/vulkan"]
+# Offline NLLB drafts that the on-device assistant polishes (builds CTranslate2 with cmake).
+# Without it, the on-device assistant translates directly, like a cloud one.
+local-mt = ["book-core/local-mt"]

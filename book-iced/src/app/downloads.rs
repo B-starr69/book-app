@@ -176,11 +176,18 @@ impl MyApp {
             content = content.push(self.assistant_row(model));
         }
 
-        content = content.push(space_y(4.0)).push(section("Translation"));
-        for model in nllb::MODELS {
-            content = content.push(self.translation_row(model));
+        // Builds without NLLB only list models already downloaded, so they can be deleted.
+        let translation_models: Vec<_> = nllb::MODELS
+            .iter()
+            .filter(|m| nllb::BUILT_IN || nllb::is_downloaded(m))
+            .collect();
+        if !translation_models.is_empty() {
+            content = content.push(space_y(4.0)).push(section("Translation"));
+            for model in translation_models {
+                content = content.push(self.translation_row(model));
+            }
+            content = content.push(muted(nllb::LICENSE_NOTE.into()));
         }
-        content = content.push(muted(nllb::LICENSE_NOTE.into()));
 
         content = content.push(space_y(4.0)).push(section("Voices"));
         if self.voice_library.installed.is_empty() {

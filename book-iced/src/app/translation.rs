@@ -497,7 +497,7 @@ impl MyApp {
     }
 
     /// Why the reading assistant can't run, found without loading anything. Translation needs
-    /// it: it reads the story for context and polishes every draft.
+    /// it: it reads the story for context and does or finishes the translating.
     fn missing_assistant(&self) -> Option<String> {
         match self.ai.backend {
             AiBackend::Cloud => self
@@ -510,8 +510,8 @@ impl MyApp {
                     && !book_core::ai::is_model_downloaded(self.ai.model()) =>
             {
                 Some(
-                    "Translation needs the reading assistant: it reads the story and polishes \
-                     each draft. Download its model, or pick a cloud provider, in Settings → \
+                    "Translation needs the reading assistant: it reads the story and \
+                     translates. Download its model, or pick a cloud provider, in Settings → \
                      Reading assistant."
                         .into(),
                 )
@@ -538,8 +538,7 @@ impl MyApp {
     /// model.
     fn translation_blocker(&self) -> Option<String> {
         self.missing_assistant().or_else(|| {
-            let needs_draft = self.ai.backend == AiBackend::Local;
-            (needs_draft && draft_model(nllb::MODELS).is_none()).then(|| {
+            (self.drafts_first() && draft_model(nllb::MODELS).is_none()).then(|| {
                 format!(
                     "Download the offline draft model below first ({}).",
                     format_size(nllb::MODELS[0].size_bytes())
@@ -548,19 +547,23 @@ impl MyApp {
         })
     }
 
+    /// Whether the assistant polishes an NLLB draft instead of translating directly: only the
+    /// small on-device one, and only in builds with NLLB.
+    fn drafts_first(&self) -> bool {
+        self.ai.backend == AiBackend::Local && nllb::BUILT_IN
+    }
+
     fn start_pipeline(&mut self, key: ChapterKey) -> Task<Message> {
-        // Only the small on-device assistant needs a machine draft to work from.
-        let drafter = match self.ai.backend {
-            AiBackend::Cloud => None,
-            AiBackend::Local => {
-                let Some(model) = draft_model(nllb::MODELS) else {
-                    return Task::none();
-                };
-                Some(Drafter {
-                    engine: self.translation.nllb.clone(),
-                    model,
-                })
-            }
+        let drafter = if self.drafts_first() {
+            let Some(model) = draft_model(nllb::MODELS) else {
+                return Task::none();
+            };
+            Some(Drafter {
+                engine: self.translation.nllb.clone(),
+                model,
+            })
+        } else {
+            None
         };
         let engine = match self.translation_engine(AfterEngine::Translate) {
             Ok(engine) => engine,
@@ -1150,12 +1153,11 @@ impl MyApp {
             AiBackend::Local => format!("its on-device model, {}", self.ai.model().name),
             AiBackend::Cloud => format!("its cloud model, {}", self.ai.cloud.model),
         };
-        let how = match self.ai.backend {
-            AiBackend::Cloud => "then translates with the story so far",
-            AiBackend::Local => {
-                "then polishes a draft an offline model makes of every paragraph, with the story \
-                 so far"
-            }
+        let how = if self.drafts_first() {
+            "then polishes a draft an offline model makes of every paragraph, with the story so \
+             far"
+        } else {
+            "then translates with the story so far"
         };
         let engine_note = format!(
             "The reading assistant ({assistant}) reads each chapter, keeps names consistent, \
@@ -1221,8 +1223,8 @@ impl MyApp {
             glossary = glossary.push(text(status).size(11).color(theme::TEXT_SLATE_400));
         }
         body = body.push(glossary);
-        // Drafts are only made for the on-device assistant.
-        if self.ai.backend == AiBackend::Local {
+        // Drafts are only made for the on-device assistant, in builds with NLLB.
+        if self.drafts_first() {
             body = body.push(self.render_nllb_models());
         }
         body = body.push(text(engine_note).size(11).color(theme::TEXT_SLATE_500));
@@ -2221,9 +2223,19 @@ mod tests {
         assert_eq!(app.translation_blocker(), None);
     }
 
+    #[test]
+    fn the_on_device_assistant_drafts_first_only_with_nllb_built_in() {
+        let mut app = reading_app();
+        app.ai.backend = AiBackend::Local;
+        assert_eq!(app.drafts_first(), nllb::BUILT_IN);
+        app.ai.backend = AiBackend::Cloud;
+        assert!(!app.drafts_first());
+    }
+
     /// The whole pipeline on the real models: the reading assistant reads the chapter, fills
     /// the glossary, and polishes NLLB's drafts. Needs the default assistant model and an NLLB
     /// model downloaded; run with `--ignored --nocapture`.
+    #[cfg(feature = "local-mt")]
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn live_pipeline_translates_a_chapter() {

@@ -46,9 +46,10 @@ ego-tree = "0.11"
 ct2rs = { version = "0.11.3", optional = true, default-features = false, features = ["ruy", "sentencepiece"] }
 
 [features]
-default = ["vulkan", "local-tts", "local-mt"]
+default = ["vulkan", "local-tts"]
 local-ai = ["dep:llama-cpp-2"]
 local-tts = ["dep:sherpa-onnx", "dep:sherpa-onnx-sys"]
+# Offline NLLB drafts for the on-device assistant. Off by default: it builds CTranslate2 with cmake.
 local-mt = ["dep:ct2rs"]
 # GPU offload through Vulkan (needs vulkan-loader-devel, vulkan-headers and glslc to build).
 vulkan = ["local-ai", "llama-cpp-2/vulkan"]

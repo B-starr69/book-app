@@ -375,8 +375,39 @@ pub fn language_pair(from: &str, to: &str) -> Result<(&'static str, &'static str
     Ok((source, target))
 }
 
+/// Whether this build can run NLLB (the `local-mt` feature). Without it the on-device
+/// assistant translates directly, like a cloud one.
+pub const BUILT_IN: bool = cfg!(feature = "local-mt");
+
 #[cfg(feature = "local-mt")]
 pub use engine::NllbEngine;
+
+/// Stands in for the engine in builds without NLLB, so callers compile the same way; it never
+/// translates.
+#[cfg(not(feature = "local-mt"))]
+#[derive(Default)]
+pub struct NllbEngine;
+
+#[cfg(not(feature = "local-mt"))]
+impl NllbEngine {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn unload(&self) {}
+
+    pub fn translate(
+        &self,
+        _model: &'static NllbModel,
+        _paragraphs: &[String],
+        _glossary: &[GlossaryEntry],
+        _from: &str,
+        _to: &str,
+        _cancel: &AtomicBool,
+    ) -> Result<Vec<NllbParagraph>> {
+        bail!("This build doesn't include offline translation (NLLB)")
+    }
+}
 
 #[cfg(feature = "local-mt")]
 mod engine {

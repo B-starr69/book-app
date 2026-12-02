@@ -23,6 +23,11 @@ A desktop reader for web novels and EPUBs, written in Rust with [iced](https://i
   `--no-default-features --features book-core/local-ai`). Can also use any
   OpenAI-compatible cloud provider; API keys are kept in the system keyring
 
+- **Chapter translation** by the reading assistant: it reads the chapter, keeps a per-language
+  glossary of names (with genders), then translates with the story so far. Optional offline NLLB
+  drafts for the on-device assistant: build with `--features book-iced/local-mt` (needs cmake;
+  the NLLB weights are CC-BY-NC, non-commercial). Without it, every assistant translates directly
+
 ## Reader shortcuts
 
 | Key                         | Action                                      |
