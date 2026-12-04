@@ -433,9 +433,15 @@ impl MyApp {
         if self.translation.glossary_filling {
             return Task::none();
         }
+        let chapter_text = self
+            .active_chapter
+            .as_ref()
+            .map(|(_, blocks)| super::ai::blocks_text(blocks))
+            .unwrap_or_default();
         let update = translate::glossary_update(
             &self.known_characters(),
             &self.translation.glossary_stored,
+            &chapter_text,
             &key.2,
         );
         if update.ready.is_empty() && update.to_translate.is_empty() {
@@ -1841,7 +1847,7 @@ impl TranslationJob {
             .get_glossary(source, book, to)
             .await
             .map_err(|e| e.to_string())?;
-        let update = translate::glossary_update(characters, &stored, to);
+        let update = translate::glossary_update(characters, &stored, &self.chapter_text, to);
         if update.ready.is_empty() && update.to_translate.is_empty() {
             return Ok(stored);
         }
@@ -2408,7 +2414,7 @@ mod tests {
             gender: Gender::Male,
         }];
         let key = ("src".to_string(), "book".to_string(), "en".to_string());
-        let update = translate::glossary_update(&characters, &[], "en");
+        let update = translate::glossary_update(&characters, &[], "", "en");
         let saved = fill_glossary(
             db.clone(),
             None,

@@ -175,6 +175,7 @@ pub struct GlossaryUpdate {
 pub fn glossary_update(
     characters: &[MergedCharacter],
     glossary: &[GlossaryEntry],
+    text: &str,
     to: &str,
 ) -> GlossaryUpdate {
     let mut update = GlossaryUpdate::default();
@@ -202,10 +203,12 @@ pub fn glossary_update(
         }
         // Already in the target's letters: the English-letters name, or the original itself
         // (Chinese names into Japanese).
+        // A name with an ordinary word in it ("Old Man Rom", "Ilya's Mother") is translated,
+        // even into a language with the same letters.
         let name = bare_name(&character.name);
-        let as_written = [name.as_str(), term]
-            .into_iter()
-            .find(|spelling| !spelling.is_empty() && writes_like(spelling, to));
+        let as_written = [name.as_str(), term].into_iter().find(|spelling| {
+            !spelling.is_empty() && writes_like(spelling, to) && !has_ordinary_word(spelling, text)
+        });
         if let Some(translation) = as_written {
             update.ready.push(GlossaryEntry {
                 term: term.to_string(),
@@ -241,7 +244,21 @@ pub fn glossary_update(
             .find(|e| e.term == full && e.is_used())
             .map(|e| e.translation.clone());
         for short in short_forms(&full, &known) {
-            let taken = glossary.iter().any(|e| e.term == short) || seen.iter().any(|s| s == short);
+            // Only a part the text uses on its own, as a name: "Han" isn't one if the text
+            // always writes "Han Xiao", and "Ilya's" from "Ilya's Mother" never is.
+            let alone = !text.is_empty() && {
+                let elsewhere = text.replace(full.as_str(), " ");
+                elsewhere.lines().any(|line| mentions(line, short))
+            };
+            let taken = !alone
+                || !short
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_uppercase() || !c.is_lowercase())
+                || short.contains(['\'', '’'])
+                || has_ordinary_word(short, text)
+                || glossary.iter().any(|e| e.term == short)
+                || seen.iter().any(|s| s == short);
             if taken {
                 continue;
             }
@@ -270,6 +287,18 @@ pub fn glossary_update(
         }
     }
     update
+}
+
+/// Whether `name` has a word that `text` also writes in lowercase, so an ordinary word ("Mother"
+/// in "Ilya's Mother", "Old" in "Old Man Rom") rather than part of a name. Only scripts with
+/// capitals can show it.
+fn has_ordinary_word(name: &str, text: &str) -> bool {
+    name.split(|c: char| !c.is_alphabetic())
+        .filter(|word| word.chars().next().is_some_and(char::is_uppercase))
+        .any(|word| {
+            let lower = word.to_lowercase();
+            text.split(|c: char| !c.is_alphabetic()).any(|w| w == lower)
+        })
 }
 
 /// A name without the notes in parentheses the notes sometimes add, as in "Old Wang (the
@@ -403,6 +432,15 @@ pub fn terms_prompt(
         .chain(characters.iter().map(|c| c.spelling_in_text()))
         .filter(|term| mentions(chapter_text, term))
         .collect();
+    let candidates = recurring_capitalized(chapter_text)
+        .into_iter()
+        .filter(|phrase| {
+            !known
+                .iter()
+                .any(|k| mentions(phrase, k) || mentions(k, phrase))
+        })
+        .take(CANDIDATES)
+        .collect::<Vec<_>>();
     let known = if known.is_empty() {
         String::new()
     } else {
@@ -411,13 +449,28 @@ pub fn terms_prompt(
             shorten(&known.join(", "), 1500)
         )
     };
+    let checklist = if candidates.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "First, a line for each of these capitalized words, which recur in the chapter. \
+             An ordinary word a chapter capitalizes in mid-sentence is used as a term of the \
+             story's world, so translate it; write - instead of a translation for a person's \
+             name:\n{}\nThen ",
+            candidates
+                .iter()
+                .map(|c| format!("{c} = ?"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
     Prompt {
         system: format!(
             "You are a literary translator into {target}, keeping a novel's glossary so that its \
              special terms are translated the same way in every chapter."
         ),
         user: format!(
-            "List up to {TERMS_PER_PART} terms from the chapter below that belong to this \
+            "{checklist}list up to {TERMS_PER_PART} terms from the chapter below that belong to this \
              story's world and that a translator must write the same way every time: names of \
              places, countries, organizations and races, ranks and titles, kinds of magic, \
              skills and techniques, creatures, invented words, and set ways characters address \
@@ -429,8 +482,89 @@ pub fn terms_prompt(
              If there are none, reply NONE.\n\n<chapter>\n{}\n</chapter>",
             shorten_keeping_lines(chapter_text, TERMS_TEXT_CHARS)
         ),
-        max_tokens: 40 * TERMS_PER_PART + 32,
+        max_tokens: 40 * (TERMS_PER_PART + candidates.len()) + 32,
     }
+}
+
+/// Candidates asked about in one terms request.
+const CANDIDATES: usize = 12;
+
+/// Capitalized words and phrases that come up at least twice in `text` somewhere other than the
+/// start of a sentence: "Nightmare Spell", "Aspect". These are what a book's world terms look
+/// like in scripts with capitals; elsewhere this finds nothing. Most frequent first.
+fn recurring_capitalized(text: &str) -> Vec<String> {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{L}[\p{L}'’-]*").unwrap());
+    let capital = |w: &str| w.chars().next().is_some_and(char::is_uppercase);
+    let possessive = |w: &str| w.ends_with("'s") || w.ends_with("’s");
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for line in text.lines() {
+        let words: Vec<(usize, &str)> = WORD
+            .find_iter(line)
+            .map(|m| (m.start(), m.as_str()))
+            .collect();
+        let mut i = 0;
+        while i < words.len() {
+            let (start, word) = words[i];
+            if !capital(word) {
+                i += 1;
+                continue;
+            }
+            // A run of capitalized words, up to four; a possessive ends it.
+            let mut end = i;
+            while end + 1 < words.len()
+                && end - i < 3
+                && !possessive(words[end].1)
+                && capital(words[end + 1].1)
+            {
+                end += 1;
+            }
+            let next = end + 1;
+            let before = line[..start].trim_end_matches([' ', '"', '“', '‘', '\'', '(', '[', '«']);
+            let starts_sentence = before.is_empty()
+                || before.ends_with(['.', '!', '?', '…', ':', '—'])
+                || before.ends_with("...");
+            // A sentence's first word says nothing by its capital; an ordinary one ("The") isn't
+            // part of the phrase either.
+            let mut first = i;
+            if starts_sentence && (end == i || has_ordinary_word(word, text)) {
+                first += 1;
+            }
+            if first <= end {
+                let joined = words[first..=end]
+                    .iter()
+                    .map(|(_, w)| *w)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let phrase = joined
+                    .strip_suffix("'s")
+                    .or_else(|| joined.strip_suffix("’s"))
+                    .unwrap_or(&joined)
+                    .to_string();
+                // "I" is no term; "Aspect" and "Aspects" are one.
+                if phrase != "I" && !phrase.starts_with("I'") && !phrase.starts_with("I’") {
+                    let same = |p: &str| mentions(p, &phrase) && mentions(&phrase, p);
+                    match counts.iter_mut().find(|(p, _)| same(p)) {
+                        Some((_, n)) => *n += 1,
+                        None => counts.push((phrase, 1)),
+                    }
+                }
+            }
+            i = next;
+        }
+    }
+    // An ordinary word capitalized now and then ("It", "Drink" opening a line of dialogue) is
+    // written in lowercase more often than not; a term of the world isn't.
+    let words: Vec<&str> = WORD.find_iter(text).map(|m| m.as_str()).collect();
+    let lowercase = |phrase: &str| {
+        let lower: Vec<String> = phrase.split(' ').map(str::to_lowercase).collect();
+        words
+            .windows(lower.len())
+            .filter(|window| window.iter().zip(&lower).all(|(w, l)| *w == l.as_str()))
+            .count()
+    };
+    counts.retain(|(phrase, n)| *n >= 2 && *n >= lowercase(phrase));
+    counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    counts.into_iter().map(|(p, _)| p).collect()
 }
 
 /// `text` cut to at most `limit` characters at a line break.
@@ -468,7 +602,7 @@ pub fn parse_terms(
         // Small models copy the reply form's "<term>" brackets and the glossary's "(it)" notes.
         let term = bare_name(&line.term)
             .trim_start_matches(['-', '*', '•', ' '])
-            .trim_matches(['*', '"', '\'', '“', '”', '<', '>', ' '])
+            .trim_matches(['*', '"', '\'', '‘', '’', '“', '”', '<', '>', ' '])
             .to_string();
         let translation = bare_name(&line.translation)
             .trim_matches(['*', '"', '“', '”', '<', '>', ' '])
@@ -482,6 +616,8 @@ pub fn parse_terms(
         if term.is_empty()
             || !in_text
             || translation.is_empty()
+            // A checklist answer for a name ("-"), or one left unanswered ("?").
+            || !translation.chars().any(char::is_alphabetic)
             || term.chars().count() > 40
             || term.split_whitespace().count() > 5
             || !writes_like(&translation, to)
@@ -511,7 +647,7 @@ pub fn parse_terms(
             unchecked: true,
             context,
         });
-        if entries.len() == TERMS_PER_PART {
+        if entries.len() == TERMS_PER_PART + CANDIDATES {
             break;
         }
     }
@@ -1540,13 +1676,48 @@ mod tests {
     }
 
     #[test]
+    fn recurring_capitalized_phrases_are_offered_as_candidates() {
+        let text = "The Nightmare Spell chose him. He checked the Aspect.\n\
+                    \"Aspects are rare,\" Sunny said. The Nightmare Spell was cruel.\n\
+                    Sunny's Aspect glowed. Then he slept. Then he woke.\n\
+                    An old Spell. He said, \"Drink it.\" She said, \"Drink!\"\n\
+                    They drink and drink and drink.";
+        let found = recurring_capitalized(text);
+        // "Then" and "The" only start sentences, "Sunny" comes up once elsewhere, and "Drink"
+        // is mostly written "drink".
+        assert_eq!(found, ["Nightmare Spell", "Aspect"]);
+        assert!(recurring_capitalized("林雷举起木剑。林雷笑了。").is_empty());
+
+        // Known terms aren't offered again.
+        let glossary = parse_glossary("Nightmare Spell = Sortilège du Cauchemar");
+        let prompt = terms_prompt(text, &glossary, &[], "fr");
+        assert!(
+            prompt
+                .user
+                .contains("for a person's name:\nAspect = ?\nThen list up to"),
+            "{}",
+            prompt.user
+        );
+        let terms = parse_terms(
+            "Aspect’ = Aspect\nSunny = -\nDormant = ?\nNightmare Spell = Sortilège",
+            text,
+            &[],
+            &[],
+            "fr",
+        );
+        let kept: Vec<&str> = terms.iter().map(|e| e.term.as_str()).collect();
+        assert_eq!(kept, ["Aspect", "Nightmare Spell"]);
+    }
+
+    #[test]
     fn short_forms_get_their_own_entries() {
         let characters = [
             character("Subaru Natsuki", "", Gender::Male),
             character("Felt", "", Gender::Female),
         ];
         let glossary = parse_glossary("Subaru Natsuki = ナツキ・スバル (he)");
-        let update = glossary_update(&characters, &glossary, "ja");
+        let text = "Subaru Natsuki woke. Subaru laughed. \"Natsuki?\" Felt asked.";
+        let update = glossary_update(&characters, &glossary, text, "ja");
         let asked: Vec<(&str, &str)> = update
             .to_translate
             .iter()
@@ -1563,9 +1734,34 @@ mod tests {
         assert_eq!(update.to_translate[1].gender, Gender::Male);
 
         // Into a language with the same letters, they're ready as they are.
-        let update = glossary_update(&characters, &[], "fr");
+        let update = glossary_update(&characters, &[], text, "fr");
         let ready: Vec<&str> = update.ready.iter().map(|e| e.term.as_str()).collect();
         assert_eq!(ready, ["Subaru Natsuki", "Felt", "Subaru", "Natsuki"]);
+
+        // A part the text never uses alone gets no entry: "Han Xiao" is always "Han Xiao".
+        let han = [character("Han Xiao", "", Gender::Male)];
+        let update = glossary_update(&han, &[], "Han Xiao woke. Han Xiao sighed.", "fr");
+        let ready: Vec<&str> = update.ready.iter().map(|e| e.term.as_str()).collect();
+        assert_eq!(ready, ["Han Xiao"]);
+
+        // A name with an ordinary word in it is translated, even into French; a name that
+        // only ever comes capitalized is copied.
+        let characters = [
+            character("Old Man Rom", "", Gender::Male),
+            character("Ilya's Mother", "", Gender::Female),
+            character("Lord Valentin", "", Gender::Male),
+        ];
+        let text = "The old man laughed. His mother waited. Lord Valentin bowed.\n\
+                    Rom nodded. Valentin smiled.";
+        let update = glossary_update(&characters, &[], text, "fr");
+        let asked: Vec<&str> = update
+            .to_translate
+            .iter()
+            .map(|n| n.term.as_str())
+            .collect();
+        let ready: Vec<&str> = update.ready.iter().map(|e| e.term.as_str()).collect();
+        assert_eq!(asked, ["Old Man Rom", "Ilya's Mother"]);
+        assert_eq!(ready, ["Lord Valentin", "Rom", "Valentin"]);
 
         // Once "Subaru" has its own entry, the prompt gives that and not the whole name.
         let glossary = parse_glossary("Subaru Natsuki = ナツキ・スバル (he)\nSubaru = スバル (he)");
@@ -1654,7 +1850,7 @@ Magus = Mage (rank)",
             entry("希尔曼", "Hillman Sr", Gender::Unknown, true),
             entry("德林", "", Gender::Unknown, true),
         ];
-        let update = glossary_update(&characters, &glossary, "en");
+        let update = glossary_update(&characters, &glossary, "", "en");
         // New names wait for the reader to check them, with what the notes say; a gender learned
         // for an entry already there doesn't make it new.
         let added = |term: &str, name: &str| GlossaryEntry {
@@ -1673,7 +1869,7 @@ Magus = Mage (rank)",
         assert!(update.to_translate.is_empty());
 
         // Into Arabic the names need its script, so the model is asked.
-        let update = glossary_update(&characters, &[], "ar");
+        let update = glossary_update(&characters, &[], "", "ar");
         assert!(update.ready.is_empty());
         let terms: Vec<_> = update
             .to_translate
@@ -1687,7 +1883,7 @@ Magus = Mage (rank)",
     #[test]
     fn latin_names_are_kept_as_they_are_in_latin_targets() {
         // An English novel into French: "Felt" stays a name, not "Senti".
-        let update = glossary_update(&[character("Felt", "", Gender::Female)], &[], "fr");
+        let update = glossary_update(&[character("Felt", "", Gender::Female)], &[], "", "fr");
         let added = |term: &str, translation: &str, gender: Gender, name: &str| GlossaryEntry {
             unchecked: true,
             context: format!("{name} note"),
@@ -1698,7 +1894,7 @@ Magus = Mage (rank)",
             [added("Felt", "Felt", Gender::Female, "Felt")]
         );
         // Into Japanese, Chinese names are already written right.
-        let update = glossary_update(&[character("Lin Lei", "林雷", Gender::Male)], &[], "ja");
+        let update = glossary_update(&[character("Lin Lei", "林雷", Gender::Male)], &[], "", "ja");
         assert_eq!(
             update.ready,
             [added("林雷", "林雷", Gender::Male, "Lin Lei")]
@@ -1714,6 +1910,7 @@ Magus = Mage (rank)",
                 character("Hillman", "希尔曼", Gender::Male),
             ],
             &[],
+            "",
             "ar",
         )
         .to_translate;
@@ -1961,7 +2158,7 @@ Magus = Mage (rank)",
             ),
             noted("Old Wang (the butcher)", "老王", Gender::Male, "sells meat"),
         ];
-        let update = glossary_update(&characters, &[], "en");
+        let update = glossary_update(&characters, &[], "", "en");
         assert_eq!(update.ready.len(), 1);
         assert_eq!(update.ready[0].translation, "Old Wang");
         assert_eq!(update.to_translate[0].name, "林雷");
@@ -2172,7 +2369,7 @@ Magus = Mage (rank)",
     #[test]
     fn added_names_carry_their_note_and_editing_one_checks_it() {
         let characters = [noted("Felt", "", Gender::Female, "A young thief.")];
-        let update = glossary_update(&characters, &[], "fr");
+        let update = glossary_update(&characters, &[], "", "fr");
         assert_eq!(update.ready.len(), 1);
         assert!(update.ready[0].unchecked);
         assert_eq!(update.ready[0].context, "A young thief.");

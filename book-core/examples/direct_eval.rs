@@ -145,7 +145,7 @@ async fn glossary(
 ) -> Result<Vec<GlossaryEntry>> {
     let mut glossary: Vec<GlossaryEntry> = Vec::new();
     for (chapter, characters) in chapters.iter().zip(merged) {
-        let update = translate::glossary_update(characters, &glossary, to);
+        let update = translate::glossary_update(characters, &glossary, &chapter.text(), to);
         glossary.extend(update.ready);
         for names in update.to_translate.chunks(translate::NAMES_PER_PROMPT) {
             let reply = ask(assistant, &translate::name_translation_prompt(names, to)).await?;
@@ -160,6 +160,22 @@ async fn glossary(
             let prompt = translate::terms_prompt(part, &glossary, characters, to);
             let reply = ask(assistant, &prompt).await?;
             let found = translate::parse_terms(&reply, part, &glossary, characters, to);
+            if std::env::var("DUMP_TERMS").is_ok() {
+                let asked = prompt
+                    .user
+                    .lines()
+                    .find(|l| l.starts_with("These capitalized"));
+                eprintln!(
+                    "--- {to} {}\n{}\nreply:\n{reply}\nkept: {}",
+                    chapter.file,
+                    asked.unwrap_or("(no candidates)"),
+                    found
+                        .iter()
+                        .map(|e| e.term.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             learned += found.len();
             glossary.extend(found);
         }

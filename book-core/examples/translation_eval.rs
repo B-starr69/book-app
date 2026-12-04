@@ -182,7 +182,7 @@ fn glossary(
     characters: &[prompts::MergedCharacter],
     to: &str,
 ) -> Result<Vec<GlossaryEntry>> {
-    let update = translate::glossary_update(characters, &[], to);
+    let update = translate::glossary_update(characters, &[], "", to);
     let mut entries = update.ready;
     for names in update.to_translate.chunks(translate::NAMES_PER_PROMPT) {
         let reply = generate(llm, &translate::name_translation_prompt(names, to))?;
