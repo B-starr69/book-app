@@ -392,8 +392,19 @@ impl MyApp {
         match message {
             AiMessage::SettingsLoaded(saved) => {
                 let saved = *saved;
-                if let Some(id) = saved.model_id.filter(|id| ai::model_info(id).is_some()) {
-                    self.ai.model_id = id;
+                match saved.model_id.filter(|id| ai::model_info(id).is_some()) {
+                    Some(id) => self.ai.model_id = id,
+                    // Never picked one: the default, unless a model is already downloaded and
+                    // the default isn't (it changed since), so nothing new has to be fetched.
+                    None => {
+                        if let Some(default) = ai::model_info(ai::DEFAULT_MODEL_ID)
+                            && !ai::is_model_downloaded(default)
+                            && let Some(have) =
+                                ai::MODELS.iter().find(|m| ai::is_model_downloaded(m))
+                        {
+                            self.ai.model_id = have.id.to_string();
+                        }
+                    }
                 }
                 if let Some(use_gpu) = saved.use_gpu {
                     self.ai.use_gpu = use_gpu;

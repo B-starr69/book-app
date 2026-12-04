@@ -11,7 +11,7 @@ A desktop reader for web novels and EPUBs, written in Rust with [iced](https://i
 - **Library** with per-chapter reading progress, saved on chapter change and on exit
 - **Text-to-speech** read-aloud, either on-device (Kokoro) or cloud (Edge TTS), with the next
   paragraph synthesized ahead of time so playback has no gaps
-- **Reading assistant** that runs on-device (llama.cpp, Qwen2.5 3B by default): chapter
+- **Reading assistant** that runs on-device (llama.cpp, Gemma 3 4B by default): chapter
   summaries, story so far, characters, and Q&A, using only chapters up to where you are.
   Characters it has noted are underlined in the text; click one for their summary so far.
   In a series, characters noted in earlier volumes carry over (never from later ones).

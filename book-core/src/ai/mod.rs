@@ -7,6 +7,7 @@ pub mod cloud;
 #[cfg(feature = "local-ai")]
 pub mod local;
 pub mod prompts;
+pub mod template;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,17 +28,24 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
-/// How models mark the reasoning they write into a reply before answering.
-const REASONING_TAGS: [&str; 4] = ["think", "thought", "thinking", "reasoning"];
+/// How models mark the reasoning they write into a reply before answering, as its opening and
+/// closing marks.
+const REASONING_MARKS: [(&str, &str); 5] = [
+    ("<think>", "</think>"),
+    ("<thought>", "</thought>"),
+    ("<thinking>", "</thinking>"),
+    ("<reasoning>", "</reasoning>"),
+    // Gemma 4.
+    ("<|channel>", "<channel|>"),
+];
 
 /// `reply` without the reasoning some models write into it before answering, as
 /// `<think>…</think>` or a similar tag. A reply cut off while still reasoning has no answer.
 pub fn without_thinking(reply: &str) -> String {
     let mut reply = reply.trim().to_string();
-    for tag in REASONING_TAGS {
-        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    for (open, close) in REASONING_MARKS {
         loop {
-            match (reply.find(&open), reply.find(&close)) {
+            match (reply.find(open), reply.find(close)) {
                 (Some(start), Some(end)) if start < end => {
                     reply = format!("{}{}", &reply[..start], &reply[end + close.len()..])
                         .trim()
@@ -75,9 +83,17 @@ impl std::fmt::Display for ModelInfo {
     }
 }
 
-pub const DEFAULT_MODEL_ID: &str = "qwen2.5-3b";
+pub const DEFAULT_MODEL_ID: &str = "gemma3-4b";
 
 pub const MODELS: &[ModelInfo] = &[
+    ModelInfo {
+        id: "gemma3-4b",
+        name: "Gemma 3 4B",
+        description: "Best balance of quality and speed, and the best at translation.",
+        url: "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf",
+        file_name: "gemma-3-4b-it-Q4_K_M.gguf",
+        size_bytes: 2_489_894_016,
+    },
     ModelInfo {
         id: "qwen3-4b-2507",
         name: "Qwen3 4B",
@@ -87,17 +103,9 @@ pub const MODELS: &[ModelInfo] = &[
         size_bytes: 2_497_281_120,
     },
     ModelInfo {
-        id: "gemma3-4b",
-        name: "Gemma 3 4B",
-        description: "Strong in many languages, a good pick for translation; a little slower.",
-        url: "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf",
-        file_name: "gemma-3-4b-it-Q4_K_M.gguf",
-        size_bytes: 2_489_894_016,
-    },
-    ModelInfo {
         id: "qwen2.5-3b",
         name: "Qwen2.5 3B",
-        description: "Best balance of quality and speed.",
+        description: "Faster, weaker outside English.",
         url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
         file_name: "qwen2.5-3b-instruct-q4_k_m.gguf",
         size_bytes: 2_104_932_768,
@@ -259,5 +267,9 @@ mod thinking_tests {
             "[1] Bonjour."
         );
         assert_eq!(without_thinking("<thought>*   Input: A single"), "");
+        assert_eq!(
+            without_thinking("<|channel>thought\n<channel|>[1] Bonjour."),
+            "[1] Bonjour."
+        );
     }
 }

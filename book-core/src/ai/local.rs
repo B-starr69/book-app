@@ -149,7 +149,28 @@ impl LocalLlm {
                 LlamaChatMessage::new("system".into(), system.into())?,
                 LlamaChatMessage::new("user".into(), user.clone())?,
             ];
-            let prompt = self.model.apply_chat_template(&template, &messages, true)?;
+            // llama.cpp's built-in formats first; a model it doesn't know (Gemma 4) gets its
+            // own template, rendered here.
+            let prompt = match self.model.apply_chat_template(&template, &messages, true) {
+                Ok(prompt) => prompt,
+                Err(builtin) => {
+                    let piece = |token| {
+                        String::from_utf8_lossy(&vocab.token_to_piece(token, true, None))
+                            .into_owned()
+                    };
+                    let own = template
+                        .to_string()
+                        .map_err(|e| anyhow!("Unreadable chat template: {e}"))?;
+                    super::template::render(
+                        &own,
+                        system,
+                        &user,
+                        &piece(vocab.bos()),
+                        &piece(vocab.eos()),
+                    )
+                    .map_err(|e| anyhow!("{builtin}; {e:#}"))?
+                }
+            };
             // The template already includes any BOS token the model needs.
             let tokens = vocab.tokenize(prompt.as_bytes(), false, true);
             if tokens.len() <= budget {

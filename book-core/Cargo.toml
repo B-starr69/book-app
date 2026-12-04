@@ -26,7 +26,11 @@ rquickjs-serde = "0.5.0"
 uuid = { version = "1", features = ["v4"] }
 libsql = "0.9.30"
 # On-device LLM inference (llama.cpp). Optional so mobile builds can skip the C++ toolchain.
-llama-cpp-2 = { version = "0.1.160", optional = true }
+llama-cpp-2 = { version = "0.1.161", optional = true }
+# Renders a model's own chat template when llama.cpp's built-in ones don't know its format
+# (Gemma 4, for one). Python-style string methods are what Hugging Face templates use.
+minijinja = { version = "3.1", features = ["loop_controls"] }
+minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 # OS credential store for cloud AI API keys.
 keyring = "4.2"
 scraper = "0.29.0"
