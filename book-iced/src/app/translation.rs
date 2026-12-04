@@ -145,6 +145,9 @@ pub struct TranslationState {
     /// The next chapter, translated in the background once the open one is done, in a book
     /// translated automatically.
     ahead: Option<Job>,
+    /// When the shown job started translating, and how many paragraphs were done by then: the
+    /// pace since gives the time left.
+    translating_since: Option<(ChapterKey, std::time::Instant, usize)>,
 }
 
 /// The chapter after the open one, loaded to be translated ahead.
@@ -846,6 +849,20 @@ impl MyApp {
     }
 }
 
+/// "about 3 min left", from the pace of the `done` paragraphs finished in `elapsed`; nothing
+/// until there's a pace to go on.
+fn time_left(elapsed: std::time::Duration, done: usize, remaining: usize) -> Option<String> {
+    if done == 0 || remaining == 0 {
+        return None;
+    }
+    let seconds = elapsed.as_secs_f64() / done as f64 * remaining as f64;
+    Some(if seconds < 60.0 {
+        "less than a minute left".to_string()
+    } else {
+        format!("about {} min left", (seconds / 60.0).round() as u64)
+    })
+}
+
 /// Runs `job` in the background, reporting as `TranslationMessage`s.
 fn run_job(job: TranslationJob, key: ChapterKey) -> Task<Message> {
     Task::run(
@@ -1071,6 +1088,11 @@ impl MyApp {
             }
             TranslationMessage::Stage(key, stage) => {
                 if self.translation.job.as_ref().is_some_and(|j| j.key == key) {
+                    if stage == Stage::Translating {
+                        let (done, _) = self.translation_progress();
+                        self.translation.translating_since =
+                            Some((key.clone(), std::time::Instant::now(), done));
+                    }
                     self.translation.stage = Some(stage);
                 }
                 Task::none()
@@ -1494,7 +1516,20 @@ impl MyApp {
                     "Step 2 of 3: adding new names and terms to the glossary…".into()
                 }
                 Some(Stage::Translating) => {
-                    format!("Step 3 of 3: translating… {done} of {total} paragraphs")
+                    let left = state
+                        .translating_since
+                        .as_ref()
+                        .filter(|(key, ..)| state.job.as_ref().is_some_and(|j| j.key == *key))
+                        .and_then(|(_, since, start)| {
+                            time_left(
+                                since.elapsed(),
+                                done.saturating_sub(*start),
+                                total.saturating_sub(done),
+                            )
+                        })
+                        .map(|left| format!(", {left}"))
+                        .unwrap_or_default();
+                    format!("Step 3 of 3: translating… {done} of {total} paragraphs{left}")
                 }
             };
             row![
@@ -2662,6 +2697,21 @@ mod tests {
         assert_eq!(translate::format_glossary(&entries), "林雷 = Lin Lei (he)");
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn time_left_follows_the_pace_so_far() {
+        use std::time::Duration;
+        assert_eq!(time_left(Duration::from_secs(30), 0, 10), None);
+        assert_eq!(time_left(Duration::from_secs(30), 10, 0), None);
+        assert_eq!(
+            time_left(Duration::from_secs(10), 10, 20).as_deref(),
+            Some("less than a minute left")
+        );
+        assert_eq!(
+            time_left(Duration::from_secs(60), 5, 15).as_deref(),
+            Some("about 3 min left")
+        );
     }
 
     #[test]
