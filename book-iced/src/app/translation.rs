@@ -138,6 +138,10 @@ pub struct TranslationState {
     /// The reader's instructions being edited, and as saved, which translations use.
     pub instructions: text_editor::Content,
     pub instructions_saved: String,
+    /// The open book's own instructions, likewise, and the setting they're saved under.
+    pub book_instructions: text_editor::Content,
+    pub book_instructions_saved: String,
+    pub book_instructions_key: Option<String>,
 }
 
 /// What to do once the on-device model has loaded.
@@ -208,6 +212,8 @@ pub enum TranslationMessage {
     Finished(ChapterKey, Result<(), String>),
     SetAuto(bool),
     GlossaryLoaded((String, String, String), Vec<GlossaryEntry>),
+    /// A book's own instructions, by the setting they're saved under.
+    BookInstructionsLoaded(String, String),
     EditGlossary(text_editor::Action),
     SaveGlossary,
     GlossarySaved,
@@ -346,7 +352,11 @@ impl MyApp {
         self.translation.stage = None;
         self.translation.error = None;
         self.translation.source_language = self.chapter_source_language();
-        Task::batch([self.load_cached_translation(), self.load_glossary()])
+        Task::batch([
+            self.load_cached_translation(),
+            self.load_glossary(),
+            self.load_book_instructions(),
+        ])
     }
 
     /// Stops translating when the reader closes.
@@ -943,6 +953,14 @@ impl MyApp {
                 } else {
                     save
                 }
+            }
+            TranslationMessage::BookInstructionsLoaded(key, text) => {
+                if self.book_instructions_key().as_ref() == Some(&key) {
+                    self.translation.book_instructions = text_editor::Content::with_text(&text);
+                    self.translation.book_instructions_saved = text;
+                    self.translation.book_instructions_key = Some(key);
+                }
+                Task::none()
             }
             TranslationMessage::GlossaryLoaded(key, entries) => {
                 let current = self.viewed_book.as_ref().map(|b| {
@@ -2429,6 +2447,30 @@ mod tests {
         assert_eq!(translate::format_glossary(&entries), "林雷 = Lin Lei (he)");
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_books_instructions_go_with_its_translations_only() {
+        let mut app = reading_app();
+        app.translation.instructions_saved = "Formal.".into();
+        let key = app.book_instructions_key().unwrap();
+        // Another book's, arriving late, are ignored.
+        let _ = app.update_translation(TranslationMessage::BookInstructionsLoaded(
+            "translation.book_instructions:local\tother".into(),
+            "Casual.".into(),
+        ));
+        assert_eq!(app.translation_instructions(), "Formal.");
+        let _ = app.update_translation(TranslationMessage::BookInstructionsLoaded(
+            key,
+            "Keep -san.".into(),
+        ));
+        assert_eq!(
+            app.translation_instructions(),
+            "Formal.\nFor this book in particular:\nKeep -san."
+        );
+        // Opening another book drops them until its own arrive.
+        app.viewed_book = None;
+        assert_eq!(app.translation_instructions(), "Formal.");
     }
 
     #[test]

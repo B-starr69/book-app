@@ -830,13 +830,14 @@ impl MyApp {
         }
     }
 
-    pub(super) fn save_setting(&self, key: &'static str, value: String) -> Task<Message> {
+    pub(super) fn save_setting(&self, key: impl Into<String>, value: String) -> Task<Message> {
         let Some(db) = self.database.clone() else {
             return Task::none();
         };
+        let key: String = key.into();
         Task::perform(
             async move {
-                if let Err(e) = db.set_setting(key, &value).await {
+                if let Err(e) = db.set_setting(&key, &value).await {
                     eprintln!("Failed to save setting {key}: {e}");
                 }
             },

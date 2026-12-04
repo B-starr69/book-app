@@ -18,6 +18,8 @@ use super::{Message, MyApp};
 
 pub(super) const SETTING_TUNING: &str = "translation.tuning";
 pub(super) const SETTING_INSTRUCTIONS: &str = "translation.instructions";
+/// Followed by the book's source and id.
+const BOOK_INSTRUCTIONS_PREFIX: &str = "translation.book_instructions:";
 
 /// Which kind of model the values are for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -122,6 +124,8 @@ pub enum TuneMessage {
     Reset,
     EditInstructions(text_editor::Action),
     SaveInstructions,
+    EditBookInstructions(text_editor::Action),
+    SaveBookInstructions,
 }
 
 impl MyApp {
@@ -158,14 +162,73 @@ impl MyApp {
                 state.instructions_saved = text.clone();
                 return self.save_setting(SETTING_INSTRUCTIONS, text);
             }
+            TuneMessage::EditBookInstructions(action) => {
+                state.book_instructions.perform(action);
+                return Task::none();
+            }
+            TuneMessage::SaveBookInstructions => {
+                let Some(key) = state.book_instructions_key.clone() else {
+                    return Task::none();
+                };
+                let text = state.book_instructions.text().trim().to_string();
+                state.book_instructions_saved = text.clone();
+                return self.save_setting(key, text);
+            }
         }
         let json = serde_json::to_string(&*tuning).unwrap_or_default();
         self.save_setting(SETTING_TUNING, json)
     }
 
-    /// The reader's instructions as last saved, which translations use.
+    /// The reader's instructions as last saved, which translations use: those for every book,
+    /// then the open book's own, which come later so they win where the two disagree.
     pub(super) fn translation_instructions(&self) -> String {
-        self.translation.instructions_saved.clone()
+        let state = &self.translation;
+        let book = match &state.book_instructions_key {
+            Some(key) if self.book_instructions_key().as_ref() == Some(key) => {
+                state.book_instructions_saved.as_str()
+            }
+            _ => "",
+        };
+        combined_instructions(&state.instructions_saved, book)
+    }
+
+    /// The setting the open book's instructions are saved under.
+    pub(super) fn book_instructions_key(&self) -> Option<String> {
+        let book = self.viewed_book.as_ref()?;
+        Some(format!(
+            "{BOOK_INSTRUCTIONS_PREFIX}{}\t{}",
+            book.source_id(),
+            book.id()
+        ))
+    }
+
+    /// Reads the open book's instructions, unless they're the ones already shown.
+    pub(super) fn load_book_instructions(&mut self) -> Task<Message> {
+        let Some(key) = self.book_instructions_key() else {
+            return Task::none();
+        };
+        if self.translation.book_instructions_key.as_ref() == Some(&key) {
+            return Task::none();
+        }
+        // Until they arrive, nothing of another book's shows or goes into a prompt.
+        self.translation.book_instructions = text_editor::Content::new();
+        self.translation.book_instructions_saved.clear();
+        self.translation.book_instructions_key = None;
+        let Some(db) = self.database.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                let text = db
+                    .get_setting(&key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                Message::Translation(TranslationMessage::BookInstructionsLoaded(key, text))
+            },
+            |message| message,
+        )
     }
 
     pub(super) fn render_tuning(&self) -> Element<'_, Message> {
@@ -272,15 +335,56 @@ impl MyApp {
             ));
         }
 
-        column![header, presets, advanced, instructions]
-            .spacing(8)
-            .into()
+        let mut body = column![header, presets, advanced, instructions].spacing(8);
+        if state.book_instructions_key.is_some() {
+            let editor = text_editor(&state.book_instructions)
+                .placeholder("For example: Sunny thinks in short, blunt sentences")
+                .on_action(move |a| tune(TuneMessage::EditBookInstructions(a)))
+                .height(60)
+                .size(12);
+            let mut book = column![
+                bold_text("This book's instructions")
+                    .size(12)
+                    .color(theme::TEXT_SLATE_300),
+                label("Added after yours, only for this book; they win where the two disagree."),
+                editor,
+            ]
+            .spacing(4);
+            if state.book_instructions.text().trim() != state.book_instructions_saved {
+                book = book.push(primary_button(
+                    "Save this book's instructions",
+                    tune(TuneMessage::SaveBookInstructions),
+                ));
+            }
+            body = body.push(book);
+        }
+        body.into()
+    }
+}
+
+/// The reader's general instructions and a book's own, as one text for the prompt.
+fn combined_instructions(general: &str, book: &str) -> String {
+    match (general.trim(), book.trim()) {
+        (general, "") => general.to_string(),
+        ("", book) => book.to_string(),
+        (general, book) => format!("{general}\nFor this book in particular:\n{book}"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_books_instructions_follow_the_general_ones() {
+        assert_eq!(combined_instructions("", ""), "");
+        assert_eq!(combined_instructions(" Formal. ", ""), "Formal.");
+        assert_eq!(combined_instructions("", "Keep -san."), "Keep -san.");
+        assert_eq!(
+            combined_instructions("Formal.", "Keep -san."),
+            "Formal.\nFor this book in particular:\nKeep -san."
+        );
+    }
 
     #[test]
     fn presets_follow_the_assistant_and_the_readers_changes_win() {
