@@ -25,7 +25,7 @@ use crate::html_parser::ReaderBlock;
 use crate::icons::{Icon, icon, icon_label};
 use crate::theme;
 
-use super::ai::{AiBackend, AiMessage, Engine, StoryContext, generate_text};
+use super::ai::{AiBackend, AiMessage, Engine, StoryContext, book_chapters, generate_text};
 use super::listing::{primary_button, secondary_button};
 use super::tts::tts_block_text;
 use super::tuning::{SETTING_INSTRUCTIONS, SETTING_TUNING, TuneMessage, Tuning};
@@ -142,6 +142,18 @@ pub struct TranslationState {
     pub book_instructions: text_editor::Content,
     pub book_instructions_saved: String,
     pub book_instructions_key: Option<String>,
+    /// The next chapter, translated in the background once the open one is done, in a book
+    /// translated automatically.
+    ahead: Option<Job>,
+}
+
+/// The chapter after the open one, loaded to be translated ahead.
+#[derive(Clone)]
+pub struct AheadChapter {
+    key: ChapterKey,
+    title: String,
+    blocks: Vec<ReaderBlock>,
+    stored: Option<ChapterTranslation>,
 }
 
 /// What to do once the on-device model has loaded.
@@ -212,6 +224,8 @@ pub enum TranslationMessage {
     Finished(ChapterKey, Result<(), String>),
     SetAuto(bool),
     GlossaryLoaded((String, String, String), Vec<GlossaryEntry>),
+    /// The next chapter, ready to be translated ahead; `None` if it couldn't be loaded.
+    AheadLoaded(Option<Box<AheadChapter>>),
     /// A book's own instructions, by the setting they're saved under.
     BookInstructionsLoaded(String, String),
     EditGlossary(text_editor::Action),
@@ -351,6 +365,21 @@ impl MyApp {
         self.translation.drafts = None;
         self.translation.stage = None;
         self.translation.error = None;
+        // The chapter being translated ahead is the one opened: it carries on as the shown job.
+        let open = self.chapter_key();
+        match self.translation.ahead.take() {
+            Some(ahead) if Some(&ahead.key) == open.as_ref() => {
+                let key = ahead.key.clone();
+                if let Some((_, blocks)) = &self.active_chapter {
+                    let translation = ChapterTranslation::new(blocks.len(), &self.pipeline_id());
+                    self.translation.current = Some((key.clone(), translation));
+                }
+                self.translation.drafts = Some((key, HashMap::new()));
+                self.translation.job = Some(ahead);
+            }
+            Some(ahead) => ahead.cancel.store(true, Ordering::Relaxed),
+            None => {}
+        }
         self.translation.source_language = self.chapter_source_language();
         Task::batch([
             self.load_cached_translation(),
@@ -364,6 +393,7 @@ impl MyApp {
         if let Some(job) = self.translation.job.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
+        self.cancel_ahead();
         self.translation.show_panel = false;
         self.translation.waiting_for_engine = None;
     }
@@ -586,33 +616,84 @@ impl MyApp {
         self.ai.backend == AiBackend::Local && nllb::BUILT_IN
     }
 
+    /// The offline draft model, when the assistant polishes drafts; `Err` when it's needed and
+    /// not downloaded.
+    fn drafter(&self) -> Result<Option<Drafter>, ()> {
+        if !self.drafts_first() {
+            return Ok(None);
+        }
+        let model = draft_model(nllb::MODELS).ok_or(())?;
+        Ok(Some(Drafter {
+            engine: self.translation.nllb.clone(),
+            model,
+        }))
+    }
+
+    /// Which pipeline and assistant a translation made now comes from.
+    fn pipeline_id(&self) -> String {
+        let draft_id = match self.drafter() {
+            Ok(Some(drafter)) => drafter.model.id,
+            _ => DIRECT,
+        };
+        format!("{PIPELINE_V1}{draft_id}+{}", self.engine_id())
+    }
+
     fn start_pipeline(&mut self, key: ChapterKey) -> Task<Message> {
-        let drafter = if self.drafts_first() {
-            let Some(model) = draft_model(nllb::MODELS) else {
-                return Task::none();
-            };
-            Some(Drafter {
-                engine: self.translation.nllb.clone(),
-                model,
-            })
-        } else {
-            None
+        let Ok(drafter) = self.drafter() else {
+            return Task::none();
         };
         let engine = match self.translation_engine(AfterEngine::Translate) {
             Ok(engine) => engine,
             Err(task) => return task,
         };
-        let tuned = self.translation.tuning.resolve(self.ai.backend);
-        let draft_id = drafter.as_ref().map_or(DIRECT, |d| d.model.id);
-        let engine_id = format!("{PIPELINE_V1}{draft_id}+{}", self.engine_id());
         let story = self.translation_context();
         let Some((chapter, blocks)) = &self.active_chapter else {
             return Task::none();
         };
         let translation = match &self.translation.current {
             Some((k, t)) if *k == key && t.blocks.len() == blocks.len() => t.clone(),
-            _ => ChapterTranslation::new(blocks.len(), &engine_id),
+            _ => ChapterTranslation::new(blocks.len(), &self.pipeline_id()),
         };
+        self.translation.current = Some((key.clone(), translation.clone()));
+        if self.translation.mode == ShowMode::Original {
+            self.translation.mode = ShowMode::Translated;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let Some(job) = self.new_job(
+            engine,
+            drafter,
+            key.clone(),
+            chapter.title.clone(),
+            blocks,
+            translation,
+            story,
+            cancel.clone(),
+        ) else {
+            return Task::none();
+        };
+        self.translation.job = Some(Job {
+            key: key.clone(),
+            cancel,
+        });
+        self.translation.error = None;
+        self.translation.stage = None;
+        self.translation.drafts = Some((key.clone(), HashMap::new()));
+        run_job(job, key)
+    }
+
+    /// The work of translating a chapter's untranslated paragraphs; `None` if there are none.
+    #[allow(clippy::too_many_arguments)]
+    fn new_job(
+        &self,
+        engine: Engine,
+        drafter: Option<Drafter>,
+        key: ChapterKey,
+        chapter_title: String,
+        blocks: &[ReaderBlock],
+        translation: ChapterTranslation,
+        story: StoryContext,
+        cancel: Arc<AtomicBool>,
+    ) -> Option<TranslationJob> {
         let paragraphs: Vec<(usize, String)> = blocks
             .iter()
             .enumerate()
@@ -620,25 +701,11 @@ impl MyApp {
             .map(|(i, block)| (i, tts_block_text(block)))
             .filter(|(_, text)| !text.is_empty())
             .collect();
-        let chapter_title = chapter.title.clone();
-        let chapter_text = super::ai::blocks_text(blocks);
-        self.translation.current = Some((key.clone(), translation.clone()));
-        if self.translation.mode == ShowMode::Original {
-            self.translation.mode = ShowMode::Translated;
-        }
         if paragraphs.is_empty() {
-            return Task::none();
+            return None;
         }
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.translation.job = Some(Job {
-            key: key.clone(),
-            cancel: cancel.clone(),
-        });
-        self.translation.error = None;
-        self.translation.stage = None;
-        self.translation.drafts = Some((key.clone(), HashMap::new()));
-        let job = TranslationJob {
+        let tuned = self.translation.tuning.resolve(self.ai.backend);
+        Some(TranslationJob {
             engine,
             size: tuned.size,
             learn_terms: tuned.learn_terms,
@@ -647,31 +714,156 @@ impl MyApp {
             drafter,
             db: self.database.clone(),
             from: self.translation.source_language.clone(),
-            key: key.clone(),
+            key,
             translation,
             paragraphs,
             cancel,
             chapter_title,
-            chapter_text,
+            chapter_text: super::ai::blocks_text(blocks),
             notes_model_id: self.engine_id(),
             story,
             glossary: self.glossary_entries(),
+        })
+    }
+
+    /// Once the open chapter is translated, in a book translated automatically, loads the next
+    /// one to translate it in the background, so it's ready when the reader gets there.
+    fn translate_ahead(&mut self) -> Task<Message> {
+        if !self.book_is_auto()
+            || self.translation.ahead.is_some()
+            || self.translation.job.is_some()
+        {
+            return Task::none();
+        }
+        let (Some(book), Some((chapter, _)), Some(db)) = (
+            self.viewed_book.clone(),
+            &self.active_chapter,
+            self.database.clone(),
+        ) else {
+            return Task::none();
         };
-        Task::run(
-            iced::stream::channel(32, async move |mut out| {
-                use iced::futures::SinkExt;
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let work = tokio::spawn(job.run(tx));
-                while let Some(message) = rx.recv().await {
-                    let _ = out.send(message).await;
-                }
-                let result = work.await.unwrap_or_else(|e| Err(e.to_string()));
-                let _ = out.send(TranslationMessage::Finished(key, result)).await;
-            }),
-            Message::Translation,
+        let chapters = book_chapters(&book);
+        let Some(next) = chapters
+            .iter()
+            .position(|c| c.id == chapter.id)
+            .and_then(|i| chapters.get(i + 1))
+            .cloned()
+        else {
+            return Task::none();
+        };
+        let key = (
+            book.source_id().to_string(),
+            book.id().to_string(),
+            next.id.clone(),
+            self.translation.target.clone(),
+        );
+        let source = self
+            .sources
+            .iter()
+            .find(|s| s.source.id == book.source_id())
+            .cloned();
+        Task::perform(
+            async move {
+                let html = if book.is_local() {
+                    book_core::api::get_local_novel_chapter_for_book(&book, &next.id).ok()?
+                } else {
+                    book_core::api::get_chapter_content(&db, &source?, book.id(), &next.id, false)
+                        .await
+                        .ok()?
+                };
+                let (source, book, chapter, language) = &key;
+                let stored = db
+                    .get_translation(source, book, chapter, language)
+                    .await
+                    .ok()
+                    .flatten();
+                Some(Box::new(AheadChapter {
+                    key,
+                    title: next.title,
+                    blocks: crate::html_parser::parse_html(&html),
+                    stored,
+                }))
+            },
+            |ahead| Message::Translation(TranslationMessage::AheadLoaded(ahead)),
         )
     }
 
+    /// Starts translating the next chapter, unless the reader has moved on meanwhile or the
+    /// assistant isn't ready without asking anything of them.
+    fn start_ahead(&mut self, ahead: AheadChapter) -> Task<Message> {
+        let open = self.chapter_key();
+        let still_next = open.as_ref().is_some_and(|open| {
+            open.0 == ahead.key.0 && open.1 == ahead.key.1 && open.3 == ahead.key.3
+        });
+        if !still_next
+            || open.as_ref() == Some(&ahead.key)
+            || self.translation.ahead.is_some()
+            || self.translation.job.is_some()
+        {
+            return Task::none();
+        }
+        let engine = match self.ai.backend {
+            AiBackend::Cloud if self.ai.cloud.missing().is_none() => {
+                Engine::Cloud(self.ai.cloud.config())
+            }
+            AiBackend::Local => match &self.ai.engine {
+                Some(engine) => Engine::Local(engine.clone()),
+                None => return Task::none(),
+            },
+            AiBackend::Cloud => return Task::none(),
+        };
+        let Ok(drafter) = self.drafter() else {
+            return Task::none();
+        };
+        let translation = ahead
+            .stored
+            .filter(|t| t.blocks.len() == ahead.blocks.len())
+            .unwrap_or_else(|| ChapterTranslation::new(ahead.blocks.len(), &self.pipeline_id()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let Some(job) = self.new_job(
+            engine,
+            drafter,
+            ahead.key.clone(),
+            ahead.title,
+            &ahead.blocks,
+            translation,
+            self.translation_context_ahead(),
+            cancel.clone(),
+        ) else {
+            return Task::none();
+        };
+        self.translation.ahead = Some(Job {
+            key: ahead.key.clone(),
+            cancel,
+        });
+        run_job(job, ahead.key)
+    }
+
+    fn cancel_ahead(&mut self) {
+        if let Some(ahead) = self.translation.ahead.take() {
+            ahead.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Runs `job` in the background, reporting as `TranslationMessage`s.
+fn run_job(job: TranslationJob, key: ChapterKey) -> Task<Message> {
+    Task::run(
+        iced::stream::channel(32, async move |mut out| {
+            use iced::futures::SinkExt;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let work = tokio::spawn(job.run(tx));
+            while let Some(message) = rx.recv().await {
+                let _ = out.send(message).await;
+            }
+            let result = work.await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = out.send(TranslationMessage::Finished(key, result)).await;
+        }),
+        Message::Translation,
+    )
+}
+
+impl MyApp {
     /// Runs `change` on the open glossary's database rows, then reloads the glossary.
     fn change_glossary<F, Fut>(&mut self, change: F) -> Task<Message>
     where
@@ -834,6 +1026,7 @@ impl MyApp {
                 if let Some(job) = self.translation.job.take() {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
+                self.cancel_ahead();
                 self.translation.waiting_for_engine = None;
                 Task::none()
             }
@@ -867,8 +1060,12 @@ impl MyApp {
                 if let Some(stored) = stored {
                     self.translation.current = Some((key, stored));
                 }
-                if self.book_is_auto() && !complete {
-                    return self.start_translation();
+                if self.book_is_auto() {
+                    return if complete {
+                        self.translate_ahead()
+                    } else {
+                        self.start_translation()
+                    };
                 }
                 Task::none()
             }
@@ -914,8 +1111,22 @@ impl MyApp {
                 chapter_id,
                 notes,
             }),
+            TranslationMessage::AheadLoaded(ahead) => match ahead {
+                Some(ahead) => self.start_ahead(*ahead),
+                None => Task::none(),
+            },
             TranslationMessage::Finished(key, result) => {
-                if self.translation.job.as_ref().is_some_and(|j| j.key == key) {
+                if self
+                    .translation
+                    .ahead
+                    .as_ref()
+                    .is_some_and(|j| j.key == key)
+                {
+                    self.translation.ahead = None;
+                    return Task::none();
+                }
+                let was_shown = self.translation.job.as_ref().is_some_and(|j| j.key == key);
+                if was_shown {
                     self.translation.job = None;
                     self.translation.stage = None;
                 }
@@ -933,6 +1144,10 @@ impl MyApp {
                     && Some(&key) == self.chapter_key().as_ref()
                 {
                     self.translation.error = Some(e);
+                    return Task::none();
+                }
+                if was_shown && Some(&key) == self.chapter_key().as_ref() {
+                    return self.translate_ahead();
                 }
                 Task::none()
             }
@@ -1362,7 +1577,7 @@ impl MyApp {
         );
 
         let auto = toggler(self.book_is_auto())
-            .label("Translate this book automatically")
+            .label("Translate this book automatically, a chapter ahead")
             .text_size(12)
             .size(16)
             .on_toggle(|on| Message::Translation(TranslationMessage::SetAuto(on)));
@@ -2447,6 +2662,60 @@ mod tests {
         assert_eq!(translate::format_glossary(&entries), "林雷 = Lin Lei (he)");
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_chapter_translated_ahead_carries_on_when_opened() {
+        let mut app = reading_app();
+        let open = app.chapter_key().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.translation.ahead = Some(Job {
+            key: open.clone(),
+            cancel: cancel.clone(),
+        });
+        let _ = app.translation_on_chapter_open();
+        assert!(app.translation.ahead.is_none());
+        assert_eq!(app.translation.job.as_ref().map(|j| &j.key), Some(&open));
+        assert!(!cancel.load(Ordering::Relaxed));
+        // Progress from it now shows.
+        let _ = app.update_translation(TranslationMessage::Progress(
+            open.clone(),
+            vec![(0, "Bonjour.".into())],
+        ));
+        assert_eq!(app.translated_block(0), Some("Bonjour."));
+
+        // Opening any other chapter stops it.
+        let other = Arc::new(AtomicBool::new(false));
+        let mut elsewhere = open;
+        elsewhere.2 = "some-other-chapter".into();
+        app.translation.ahead = Some(Job {
+            key: elsewhere,
+            cancel: other.clone(),
+        });
+        let _ = app.translation_on_chapter_open();
+        assert!(app.translation.ahead.is_none());
+        assert!(other.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_finished_job_translated_ahead_leaves_the_shown_one_alone() {
+        let mut app = reading_app();
+        let open = app.chapter_key().unwrap();
+        let mut next = open.clone();
+        next.2 = "next".into();
+        app.translation.job = Some(Job {
+            key: open.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        app.translation.ahead = Some(Job {
+            key: next.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let _ = app.update_translation(TranslationMessage::Finished(next, Err("boom".into())));
+        assert!(app.translation.ahead.is_none());
+        assert!(app.translation.job.is_some());
+        // Its failure isn't the open chapter's.
+        assert!(app.translation.error.is_none());
     }
 
     #[test]

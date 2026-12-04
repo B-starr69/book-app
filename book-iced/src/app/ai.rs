@@ -1111,13 +1111,27 @@ impl MyApp {
     /// (earlier volumes included, hidden characters left out), who's hidden, and the recap when
     /// it doesn't run past the reader.
     pub(super) fn translation_context(&self) -> StoryContext {
+        self.story_context(false)
+    }
+
+    /// The notes the chapter after the open one starts from, when it's translated ahead: the
+    /// open chapter's notes count too.
+    pub(super) fn translation_context_ahead(&self) -> StoryContext {
+        self.story_context(true)
+    }
+
+    fn story_context(&self, with_open_chapter: bool) -> StoryContext {
         let is_current =
             self.ai.notes_book.is_some() && self.ai.notes_book == self.current_book_key();
         if !is_current {
             return StoryContext::default();
         }
         let read = self.read_chapters();
-        let before = &read[..read.len().saturating_sub(1)];
+        let before = if with_open_chapter {
+            read
+        } else {
+            &read[..read.len().saturating_sub(1)]
+        };
         let mut entries = self.ai.earlier_entries.clone();
         entries.extend(before.iter().filter_map(|c| {
             Some(ChapterNotesEntry {
@@ -2195,7 +2209,7 @@ fn speech_models(models: &[String]) -> impl Iterator<Item = &String> {
         .filter(|m| m.contains("tts") || m.contains("speech"))
 }
 
-fn book_chapters(book: &Book) -> &[Chapter] {
+pub(super) fn book_chapters(book: &Book) -> &[Chapter] {
     match book {
         Book::WebNovel(webnovel) => &webnovel.chapters,
         Book::Novel(novel) => &novel.chapters,
