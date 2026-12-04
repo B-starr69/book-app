@@ -337,13 +337,21 @@ async fn main() -> Result<()> {
             let prompt = |batch: &[(usize, String)]| {
                 translate::context_translation_prompt(batch, Some("en"), to, &context, size)
             };
+            if std::env::var("DUMP_PROMPT").is_ok() {
+                let p = prompt(&batch);
+                eprintln!("--- system\n{}\n--- user\n{}", p.system, p.user);
+            }
             let reply = ask(&assistant, &prompt(&batch)).await?;
             let mut got = translate::parse_direct(&reply, &batch, to);
             for paragraph in &batch {
                 if !got.contains_key(&paragraph.0) {
                     let one = std::slice::from_ref(paragraph);
                     let reply = ask(&assistant, &prompt(one)).await?;
-                    got.extend(translate::parse_direct(&reply, one, to));
+                    let parsed = translate::parse_direct(&reply, one, to);
+                    if parsed.is_empty() {
+                        eprintln!("{to} [{}] still missing; reply:\n{reply}", paragraph.0);
+                    }
+                    got.extend(parsed);
                 }
             }
             // Checks, and one more try for each paragraph that fails them.

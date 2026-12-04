@@ -224,6 +224,51 @@ pub fn glossary_update(
             });
         }
     }
+
+    // Short forms get entries of their own, so that "Subaru" is written as the part of
+    // "Subaru Natsuki"'s translation it is, and not as the whole name. Asked after the full
+    // names, in the same request, so that they agree.
+    let known: Vec<String> = characters
+        .iter()
+        .map(|c| bare_name(c.spelling_in_text()))
+        .collect();
+    let known: Vec<&str> = known.iter().map(String::as_str).collect();
+    for character in characters {
+        let full = bare_name(character.spelling_in_text());
+        let full_translation = glossary
+            .iter()
+            .chain(&update.ready)
+            .find(|e| e.term == full && e.is_used())
+            .map(|e| e.translation.clone());
+        for short in short_forms(&full, &known) {
+            let taken = glossary.iter().any(|e| e.term == short) || seen.iter().any(|s| s == short);
+            if taken {
+                continue;
+            }
+            seen.push(short.to_string());
+            let note = match &full_translation {
+                Some(translation) => format!("Short for {full} ({translation})."),
+                None => format!("Short for {full}."),
+            };
+            if writes_like(short, to) {
+                update.ready.push(GlossaryEntry {
+                    term: short.to_string(),
+                    translation: short.to_string(),
+                    gender: character.gender,
+                    edited: false,
+                    unchecked: true,
+                    context: note,
+                });
+            } else {
+                update.to_translate.push(NameToTranslate {
+                    term: short.to_string(),
+                    name: short.to_string(),
+                    gender: character.gender,
+                    note,
+                });
+            }
+        }
+    }
     update
 }
 
@@ -819,11 +864,21 @@ fn story_context(
     };
 
     let mut names = Vec::new();
+    let mut has_short_forms = false;
     for entry in context.glossary.iter().filter(|e| e.is_used()) {
         let line = if sources.iter().any(|text| mentions(text, &entry.term)) {
             format!("- {} → {}\n", entry.term, entry.translation)
-        } else if let Some(short) = short_form(&entry.term) {
-            format!("- {short} = {} → {}\n", entry.term, entry.translation)
+        } else if let Some(short) = short_form(&entry.term).filter(|short| {
+            !context
+                .glossary
+                .iter()
+                .any(|e| e.term == *short && e.is_used())
+        }) {
+            has_short_forms = true;
+            format!(
+                "- {short}, short for {} → {}\n",
+                entry.term, entry.translation
+            )
         } else {
             continue;
         };
@@ -879,10 +934,12 @@ fn story_context(
         user.push('\n');
     }
     if !names.is_empty() {
-        user.push_str(
-            "Always write these names exactly like this (\"Rom = Old Man Rom\" means the text \
-             calls Old Man Rom just Rom; write that part of the name the same way):\n",
-        );
+        user.push_str(if has_short_forms {
+            "Always write these names like this. For \"Rom, short for Old Man Rom\", write \
+             only the part that means Rom, not the whole name:\n"
+        } else {
+            "Always write these names like this:\n"
+        });
         user.extend(names);
         user.push('\n');
     }
@@ -1173,7 +1230,33 @@ pub fn looks_translated(original: &str, translation: &str, to: &str) -> bool {
     if target_uses_source {
         return true;
     }
-    let letters: Vec<Script> = translation.chars().filter_map(script_of).collect();
+    // Runs of letters in one script. A run in the source's script that starts with a capital
+    // is a name or an acronym ("NPC") kept as written, which translations often do: it counts
+    // for neither side.
+    let mut letters: Vec<Script> = Vec::new();
+    let mut run: Vec<(char, Script)> = Vec::new();
+    let flush = |run: &mut Vec<(char, Script)>, letters: &mut Vec<Script>| {
+        let kept_name = run
+            .first()
+            .is_some_and(|(c, script)| *script == source && c.is_uppercase());
+        if !kept_name {
+            letters.extend(run.iter().map(|(_, script)| *script));
+        }
+        run.clear();
+    };
+    for c in translation.chars() {
+        match script_of(c) {
+            Some(script) if run.last().is_none_or(|(_, last)| *last == script) => {
+                run.push((c, script))
+            }
+            Some(script) => {
+                flush(&mut run, &mut letters);
+                run.push((c, script));
+            }
+            None => flush(&mut run, &mut letters),
+        }
+    }
+    flush(&mut run, &mut letters);
     if letters.is_empty() {
         return true;
     }
@@ -1457,6 +1540,47 @@ mod tests {
     }
 
     #[test]
+    fn short_forms_get_their_own_entries() {
+        let characters = [
+            character("Subaru Natsuki", "", Gender::Male),
+            character("Felt", "", Gender::Female),
+        ];
+        let glossary = parse_glossary("Subaru Natsuki = ナツキ・スバル (he)");
+        let update = glossary_update(&characters, &glossary, "ja");
+        let asked: Vec<(&str, &str)> = update
+            .to_translate
+            .iter()
+            .map(|n| (n.term.as_str(), n.note.as_str()))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                ("Felt", "Felt note"),
+                ("Subaru", "Short for Subaru Natsuki (ナツキ・スバル)."),
+                ("Natsuki", "Short for Subaru Natsuki (ナツキ・スバル)."),
+            ]
+        );
+        assert_eq!(update.to_translate[1].gender, Gender::Male);
+
+        // Into a language with the same letters, they're ready as they are.
+        let update = glossary_update(&characters, &[], "fr");
+        let ready: Vec<&str> = update.ready.iter().map(|e| e.term.as_str()).collect();
+        assert_eq!(ready, ["Subaru Natsuki", "Felt", "Subaru", "Natsuki"]);
+
+        // Once "Subaru" has its own entry, the prompt gives that and not the whole name.
+        let glossary = parse_glossary("Subaru Natsuki = ナツキ・スバル (he)\nSubaru = スバル (he)");
+        let context = CleanupContext {
+            glossary: &glossary,
+            ..CleanupContext::default()
+        };
+        let batch = paras(&["Subaru looked at his stomach."]);
+        let user =
+            context_translation_prompt(&batch, Some("en"), "ja", &context, BatchSize::CLOUD).user;
+        assert!(user.contains("- Subaru → スバル\n"), "{user}");
+        assert!(!user.contains("short for"), "{user}");
+    }
+
+    #[test]
     fn glossary_lines_carry_gender_both_ways() {
         let entries = parse_glossary(
             "林雷 = Linley (he)
@@ -1641,6 +1765,21 @@ Magus = Mage (rank)",
             "ja"
         ));
         assert!(looks_translated("剑", "剣を上げた", "ja"));
+
+        // Names and acronyms kept as written don't make a short line look untranslated, but
+        // the rest of a sentence left in English does.
+        let en = "If I'm an NPC... I should be protected by the system... right?";
+        assert!(looks_translated(
+            en,
+            "もし俺がNPCなら……システムによって守られているはず……だよな？",
+            "ja"
+        ));
+        assert!(!looks_translated(
+            en,
+            "If I'm an NPC... 守られているはず",
+            "ja"
+        ));
+        assert!(!looks_translated(en, en, "ja"));
     }
 
     fn draft(index: usize, source: &str, draft: &str) -> DraftParagraph {
@@ -1925,7 +2064,7 @@ Magus = Mage (rank)",
         let user =
             context_translation_prompt(&batch, Some("en"), "ar", &context, BatchSize::CLOUD).user;
         assert!(
-            user.contains("- Rom = Old Man Rom → العجوز روم\n"),
+            user.contains("- Rom, short for Old Man Rom → العجوز روم\n"),
             "{user}"
         );
         assert!(user.contains("- العجوز روم: male."), "{user}");
