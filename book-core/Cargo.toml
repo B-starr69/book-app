@@ -57,3 +57,7 @@ vulkan = ["local-ai", "llama-cpp-2/vulkan"]
 # Mobile app lifecycle
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.12"
+
+[[example]]
+name = "ai_smoke"
+required-features = ["local-ai"]
