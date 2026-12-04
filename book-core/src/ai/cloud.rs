@@ -166,11 +166,43 @@ pub async fn generate(
     }
     let body = chat_body(config, prompt);
     let client = client()?;
+    // A busy provider sometimes drops the stream while the model is still reasoning, before a
+    // word of the answer: that is asked again. One dropped after the answer began keeps what
+    // came, as asking again would show the answer twice.
+    let mut drops = 0;
+    loop {
+        let streamed = stream_reply(config, &client, &body, cancel, &mut on_text).await?;
+        let answer = super::without_thinking(&streamed.reply);
+        if streamed.complete || !answer.is_empty() || drops == MAX_DROPPED_STREAMS {
+            return Ok(answer);
+        }
+        drops += 1;
+    }
+}
+
+/// How many times a stream dropped before its answer began is asked again.
+const MAX_DROPPED_STREAMS: usize = 2;
+
+/// What came back from one request.
+struct Streamed {
+    reply: String,
+    /// Whether the provider said it was done, rather than the stream just ending.
+    complete: bool,
+}
+
+/// One request, waiting through rate limits, and its streamed reply.
+async fn stream_reply(
+    config: &CloudConfig,
+    client: &reqwest::Client,
+    body: &Value,
+    cancel: &AtomicBool,
+    on_text: &mut impl FnMut(&str),
+) -> Result<Streamed> {
     let mut retries = RETRY_WAITS.iter();
     let mut response = loop {
         let response = config
-            .request(&client, reqwest::Method::POST, "chat/completions")
-            .json(&body)
+            .request(client, reqwest::Method::POST, "chat/completions")
+            .json(body)
             .send()
             .await
             .context("Couldn't reach the provider")?;
@@ -196,6 +228,7 @@ pub async fn generate(
     };
 
     let mut reply = String::new();
+    let mut complete = false;
     // Server-sent events: `data: {json}` lines; chunks can split lines and UTF-8 characters.
     let mut buffer: Vec<u8> = Vec::new();
     loop {
@@ -216,7 +249,10 @@ pub async fn generate(
             };
             let data = data.trim();
             if data == "[DONE]" {
-                return Ok(super::without_thinking(&reply));
+                return Ok(Streamed {
+                    reply,
+                    complete: true,
+                });
             }
             let event: Value = match serde_json::from_str(data) {
                 Ok(event) => event,
@@ -225,7 +261,14 @@ pub async fn generate(
             if let Some(message) = event["error"]["message"].as_str() {
                 bail!("Provider error: {message}");
             }
-            if let Some(piece) = event["choices"][0]["delta"]["content"].as_str() {
+            let choice = &event["choices"][0];
+            if choice["finish_reason"].is_string() {
+                complete = true;
+            }
+            if is_reasoning(&choice["delta"]) {
+                continue;
+            }
+            if let Some(piece) = choice["delta"]["content"].as_str() {
                 if !piece.is_empty() {
                     on_text(piece);
                     reply.push_str(piece);
@@ -233,7 +276,13 @@ pub async fn generate(
             }
         }
     }
-    Ok(super::without_thinking(&reply))
+    Ok(Streamed { reply, complete })
+}
+
+/// Whether a streamed piece is the model's reasoning rather than its answer, as Google marks
+/// it. (Reasoning sent in a field of its own, such as `reasoning_content`, is never read.)
+fn is_reasoning(delta: &Value) -> bool {
+    delta["extra_content"]["google"]["thought"] == true
 }
 
 /// How long to wait before each new attempt after a rate limit (HTTP 429) or an overloaded
@@ -546,6 +595,14 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Pick a model"));
+    }
+
+    #[test]
+    fn reasoning_pieces_are_told_apart_from_the_answer() {
+        let thought =
+            json!({"content": "<thought>* Source", "extra_content": {"google": {"thought": true}}});
+        assert!(is_reasoning(&thought));
+        assert!(!is_reasoning(&json!({"content": "</thought>[1] Bonjour."})));
     }
 
     #[test]

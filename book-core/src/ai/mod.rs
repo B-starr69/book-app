@@ -27,24 +27,31 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
-/// `reply` without the reasoning some models write into it before answering, in
-/// `<think>…</think>`. A reply cut off while still reasoning has no answer in it.
+/// How models mark the reasoning they write into a reply before answering.
+const REASONING_TAGS: [&str; 4] = ["think", "thought", "thinking", "reasoning"];
+
+/// `reply` without the reasoning some models write into it before answering, as
+/// `<think>…</think>` or a similar tag. A reply cut off while still reasoning has no answer.
 pub fn without_thinking(reply: &str) -> String {
-    let Some(start) = reply.find("<think>") else {
-        // Some templates open the block in the prompt, so the reply only closes it.
-        return match reply.find("</think>") {
-            Some(end) => reply[end + "</think>".len()..].trim().to_string(),
-            None => reply.to_string(),
-        };
-    };
-    let after = &reply[start..];
-    match after.find("</think>") {
-        Some(end) => {
-            let rest = format!("{}{}", &reply[..start], &after[end + "</think>".len()..]);
-            without_thinking(rest.trim())
+    let mut reply = reply.trim().to_string();
+    for tag in REASONING_TAGS {
+        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+        loop {
+            match (reply.find(&open), reply.find(&close)) {
+                (Some(start), Some(end)) if start < end => {
+                    reply = format!("{}{}", &reply[..start], &reply[end + close.len()..])
+                        .trim()
+                        .to_string();
+                }
+                // Opened and never closed: cut off while reasoning.
+                (Some(start), _) => reply = reply[..start].trim().to_string(),
+                // Some templates open the block in the prompt, so the reply only closes it.
+                (None, Some(end)) => reply = reply[end + close.len()..].trim().to_string(),
+                (None, None) => break,
+            }
         }
-        None => reply[..start].trim().to_string(),
     }
+    reply
 }
 
 pub fn is_cancelled(err: &anyhow::Error) -> bool {
@@ -231,5 +238,10 @@ mod thinking_tests {
             "[1] Bonjour."
         );
         assert_eq!(without_thinking("<think>still going and cut off"), "");
+        assert_eq!(
+            without_thinking("<thought>*   Source: \"[1] Hello\"</thought>[1] Bonjour."),
+            "[1] Bonjour."
+        );
+        assert_eq!(without_thinking("<thought>*   Input: A single"), "");
     }
 }

@@ -13,7 +13,8 @@
 //! the assistant polish machine drafts (m2m100-1.2b on Cloudflare, standing in for NLLB) instead
 //! of translating directly.
 //!
-//! Account in `CF_ACCOUNT_ID`, token in `CF_API_TOKEN`. Writes
+//! Workers AI models need `CF_ACCOUNT_ID` and `CF_API_TOKEN`; other model ids go to Google AI
+//! Studio with `GEMINI_API_KEY`. Writes
 //! `<eval>/runs/<label>/<book>-<chapter>-<lang>.md`.
 
 use book_core::nllb;
@@ -205,12 +206,27 @@ async fn main() -> Result<()> {
     };
     let draft = flag("--draft");
     let instructions = arg("--instructions").unwrap_or_default();
-    let account = std::env::var("CF_ACCOUNT_ID").context("CF_ACCOUNT_ID")?;
-    let token = std::env::var("CF_API_TOKEN").context("CF_API_TOKEN")?;
-    let assistant = CloudConfig {
-        base_url: format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1"),
-        model: model.clone(),
-        api_key: Some(std::env::var("CF_API_TOKEN").context("CF_API_TOKEN")?),
+    // Workers AI models ("@cf/...") on Cloudflare; anything else is a Google AI Studio model,
+    // through the same OpenAI-compatible endpoint the app uses for a Gemini key. Drafts always
+    // come from Cloudflare.
+    let account = std::env::var("CF_ACCOUNT_ID").unwrap_or_default();
+    let token = std::env::var("CF_API_TOKEN").unwrap_or_default();
+    let assistant = if model.starts_with("@cf/") {
+        CloudConfig {
+            base_url: format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1"),
+            model: model.clone(),
+            api_key: Some(
+                Some(token.clone())
+                    .filter(|t| !t.is_empty())
+                    .context("CF_API_TOKEN")?,
+            ),
+        }
+    } else {
+        CloudConfig {
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            model: model.clone(),
+            api_key: Some(std::env::var("GEMINI_API_KEY").context("GEMINI_API_KEY")?),
+        }
     };
 
     let mut chapters = load_chapters(&eval.join("books").join(&book))?;
