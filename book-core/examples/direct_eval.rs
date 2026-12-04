@@ -13,8 +13,9 @@
 //! the assistant polish machine drafts (m2m100-1.2b on Cloudflare, standing in for NLLB) instead
 //! of translating directly.
 //!
-//! Workers AI models need `CF_ACCOUNT_ID` and `CF_API_TOKEN`; other model ids go to Google AI
-//! Studio with `GEMINI_API_KEY`. Writes
+//! Workers AI models ("@cf/...") need `CF_ACCOUNT_ID` and `CF_API_TOKEN`; other "vendor/model"
+//! ids go to OpenRouter with `OPENROUTER_API_KEY`, and bare ids to Google AI Studio with
+//! `GEMINI_API_KEY`. Writes
 //! `<eval>/runs/<label>/<book>-<chapter>-<lang>.md`.
 
 use book_core::nllb;
@@ -220,6 +221,12 @@ async fn main() -> Result<()> {
                     .filter(|t| !t.is_empty())
                     .context("CF_API_TOKEN")?,
             ),
+        }
+    } else if model.contains('/') {
+        CloudConfig {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            model: model.clone(),
+            api_key: Some(std::env::var("OPENROUTER_API_KEY").context("OPENROUTER_API_KEY")?),
         }
     } else {
         CloudConfig {

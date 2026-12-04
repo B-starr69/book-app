@@ -166,29 +166,22 @@ pub async fn generate(
     }
     let body = chat_body(config, prompt);
     let client = client()?;
-    // A busy provider sometimes drops the stream while the model is still reasoning, before a
-    // word of the answer: that is asked again. One dropped after the answer began keeps what
-    // came, as asking again would show the answer twice.
-    let mut drops = 0;
+    // A reply with no answer in it is asked again: a busy provider sometimes drops the stream
+    // while the model is still reasoning, and some end a reply before writing anything. One
+    // dropped after the answer began keeps what came, as asking again would show it twice.
+    let mut empty = 0;
     loop {
-        let streamed = stream_reply(config, &client, &body, cancel, &mut on_text).await?;
-        let answer = super::without_thinking(&streamed.reply);
-        if streamed.complete || !answer.is_empty() || drops == MAX_DROPPED_STREAMS {
+        let reply = stream_reply(config, &client, &body, cancel, &mut on_text).await?;
+        let answer = super::without_thinking(&reply);
+        if !answer.is_empty() || empty == MAX_EMPTY_REPLIES {
             return Ok(answer);
         }
-        drops += 1;
+        empty += 1;
     }
 }
 
-/// How many times a stream dropped before its answer began is asked again.
-const MAX_DROPPED_STREAMS: usize = 2;
-
-/// What came back from one request.
-struct Streamed {
-    reply: String,
-    /// Whether the provider said it was done, rather than the stream just ending.
-    complete: bool,
-}
+/// How many times a reply with no answer is asked again.
+const MAX_EMPTY_REPLIES: usize = 2;
 
 /// One request, waiting through rate limits, and its streamed reply.
 async fn stream_reply(
@@ -197,7 +190,7 @@ async fn stream_reply(
     body: &Value,
     cancel: &AtomicBool,
     on_text: &mut impl FnMut(&str),
-) -> Result<Streamed> {
+) -> Result<String> {
     let mut retries = RETRY_WAITS.iter();
     let mut response = loop {
         let response = config
@@ -228,7 +221,6 @@ async fn stream_reply(
     };
 
     let mut reply = String::new();
-    let mut complete = false;
     // Server-sent events: `data: {json}` lines; chunks can split lines and UTF-8 characters.
     let mut buffer: Vec<u8> = Vec::new();
     loop {
@@ -249,10 +241,7 @@ async fn stream_reply(
             };
             let data = data.trim();
             if data == "[DONE]" {
-                return Ok(Streamed {
-                    reply,
-                    complete: true,
-                });
+                return Ok(reply);
             }
             let event: Value = match serde_json::from_str(data) {
                 Ok(event) => event,
@@ -262,9 +251,6 @@ async fn stream_reply(
                 bail!("Provider error: {message}");
             }
             let choice = &event["choices"][0];
-            if choice["finish_reason"].is_string() {
-                complete = true;
-            }
             if is_reasoning(&choice["delta"]) {
                 continue;
             }
@@ -276,7 +262,7 @@ async fn stream_reply(
             }
         }
     }
-    Ok(Streamed { reply, complete })
+    Ok(reply)
 }
 
 /// Whether a streamed piece is the model's reasoning rather than its answer, as Google marks
