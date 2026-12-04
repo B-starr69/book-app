@@ -235,7 +235,7 @@ impl LocalLlm {
             batch.add(token, pos, &[0], true)?;
             ctx.decode(&mut batch)?;
         }
-        Ok(reply)
+        Ok(super::without_thinking(&reply))
     }
 }
 

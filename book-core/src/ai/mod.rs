@@ -27,6 +27,26 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+/// `reply` without the reasoning some models write into it before answering, in
+/// `<think>…</think>`. A reply cut off while still reasoning has no answer in it.
+pub fn without_thinking(reply: &str) -> String {
+    let Some(start) = reply.find("<think>") else {
+        // Some templates open the block in the prompt, so the reply only closes it.
+        return match reply.find("</think>") {
+            Some(end) => reply[end + "</think>".len()..].trim().to_string(),
+            None => reply.to_string(),
+        };
+    };
+    let after = &reply[start..];
+    match after.find("</think>") {
+        Some(end) => {
+            let rest = format!("{}{}", &reply[..start], &after[end + "</think>".len()..]);
+            without_thinking(rest.trim())
+        }
+        None => reply[..start].trim().to_string(),
+    }
+}
+
 pub fn is_cancelled(err: &anyhow::Error) -> bool {
     err.downcast_ref::<Cancelled>().is_some()
 }
@@ -193,4 +213,23 @@ pub async fn download_file(
     }
     tokio::fs::rename(&part_path, dest).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    use super::without_thinking;
+
+    #[test]
+    fn reasoning_written_into_the_reply_is_dropped() {
+        assert_eq!(without_thinking("[1] Bonjour."), "[1] Bonjour.");
+        assert_eq!(
+            without_thinking("<think>\n[1] draft?\n</think>\n\n[1] Bonjour."),
+            "[1] Bonjour."
+        );
+        assert_eq!(
+            without_thinking("Let me see.\n</think>\n[1] Bonjour."),
+            "[1] Bonjour."
+        );
+        assert_eq!(without_thinking("<think>still going and cut off"), "");
+    }
 }

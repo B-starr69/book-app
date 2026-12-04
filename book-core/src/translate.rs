@@ -757,20 +757,41 @@ pub fn translation_prompt(
 static NUMBERED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?:\*\*)?\[(\d+)\](?:\*\*)?[:.)]?\s*(.*)$").unwrap());
 
+/// "1. text" or "1) text": how some models number paragraphs instead of "[1] text".
+static LISTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:\*\*)?(\d+)[.)](?:\*\*)?\s+(.*)$").unwrap());
+
 /// Maps a reply back to block indexes. Unnumbered lines continue the
 /// paragraph before them. Paragraphs missing from the reply are left out,
 /// to be retried.
 pub fn parse_translation(reply: &str, batch: &[(usize, String)]) -> HashMap<usize, String> {
+    // "[1]" as asked, or else "1." if that's how the whole reply numbers them; a paragraph of a
+    // "[1]" reply that happens to start with "2." stays text.
+    let numbered = if reply.lines().any(|line| NUMBERED.is_match(line)) {
+        &NUMBERED
+    } else {
+        &LISTED
+    };
     let mut by_number: HashMap<usize, String> = HashMap::new();
     let mut current: Option<usize> = None;
+    // After the last paragraph, a blank line ends the answer: what follows is a remark
+    // ("Note: I kept the honorifics"), not translation.
+    let mut finished = false;
     for line in reply.lines() {
-        if let Some(caps) = NUMBERED.captures(line) {
+        if let Some(caps) = numbered.captures(line) {
             let n: usize = caps[1].parse().unwrap_or(0);
             if (1..=batch.len()).contains(&n) {
                 current = Some(n);
+                finished = false;
                 by_number.insert(n, caps[2].trim().to_string());
                 continue;
             }
+        }
+        if line.trim().is_empty() && current == Some(batch.len()) {
+            finished = true;
+        }
+        if finished {
+            continue;
         }
         if let (Some(n), text) = (current, line.trim()) {
             if !text.is_empty() {
@@ -1521,6 +1542,34 @@ mod tests {
         }];
         let cleanup = cleanup_prompt(&drafts, Some("en"), "fr", &context, BatchSize::CLOUD);
         assert!(cleanup.system.contains("Keep honorifics like -san."));
+    }
+
+    #[test]
+    fn replies_from_other_models_are_read_too() {
+        let batch = paras(&["Hello.", "Goodbye."]);
+        let by_index = |reply: &str| {
+            let mut got: Vec<(usize, String)> =
+                parse_translation(reply, &batch).into_iter().collect();
+            got.sort();
+            got
+        };
+        let both = vec![(0, "Bonjour.".to_string()), (2, "Au revoir.".to_string())];
+        // Numbered as a list instead of "[1]".
+        assert_eq!(by_index("1. Bonjour.\n2. Au revoir."), both);
+        assert_eq!(by_index("**1)** Bonjour.\n**2)** Au revoir."), both);
+        // A preamble before, and a remark after the last paragraph.
+        assert_eq!(
+            by_index("Here is the translation:\n\n[1] Bonjour.\n[2] Au revoir.\n\nNote: I kept it short."),
+            both
+        );
+        // A line of a "[1]" reply that starts like a list stays part of its paragraph.
+        assert_eq!(
+            by_index("[1] Bonjour.\n[2] Au revoir,\n2. dit-il."),
+            vec![
+                (0, "Bonjour.".to_string()),
+                (2, "Au revoir, 2. dit-il.".to_string())
+            ]
+        );
     }
 
     #[test]

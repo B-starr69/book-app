@@ -216,7 +216,7 @@ pub async fn generate(
             };
             let data = data.trim();
             if data == "[DONE]" {
-                return Ok(reply);
+                return Ok(super::without_thinking(&reply));
             }
             let event: Value = match serde_json::from_str(data) {
                 Ok(event) => event,
@@ -233,7 +233,7 @@ pub async fn generate(
             }
         }
     }
-    Ok(reply)
+    Ok(super::without_thinking(&reply))
 }
 
 /// How long to wait before each new attempt after a rate limit (HTTP 429) or an overloaded
