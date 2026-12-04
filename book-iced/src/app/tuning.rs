@@ -30,6 +30,9 @@ pub enum Preset {
     Auto,
     Small,
     Large,
+    /// The largest models, which do best with a whole chapter at once.
+    #[serde(rename = "very_large")]
+    VeryLarge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +41,8 @@ pub enum Amount {
     Low,
     Medium,
     High,
+    /// The whole chapter in one request, or all the story context there is.
+    All,
 }
 
 /// The reader's choices, as saved. A value left `None` follows the preset.
@@ -67,12 +72,14 @@ impl Tuning {
         match self.preset {
             Preset::Auto => backend == AiBackend::Local,
             Preset::Small => true,
-            Preset::Large => false,
+            Preset::Large | Preset::VeryLarge => false,
         }
     }
 
     fn amounts(&self, backend: AiBackend) -> (Amount, Amount) {
-        let usual = if self.is_small(backend) {
+        let usual = if self.preset == Preset::VeryLarge {
+            Amount::All
+        } else if self.is_small(backend) {
             Amount::Low
         } else {
             Amount::High
@@ -87,6 +94,7 @@ impl Tuning {
                 Amount::Low => pick(low),
                 Amount::Medium => (pick(low) + pick(high)) / 2,
                 Amount::High => pick(high),
+                Amount::All => pick(BatchSize::WHOLE),
             };
         let (small, large) = (BatchSize::LOCAL, BatchSize::CLOUD);
         Resolved {
@@ -236,7 +244,9 @@ impl MyApp {
         let tuning = &state.tuning;
         let backend = self.ai.backend;
         let tune = |m| Message::Translation(TranslationMessage::Tune(m));
-        let kind = if tuning.is_small(backend) {
+        let kind = if tuning.preset == Preset::VeryLarge {
+            "very large model"
+        } else if tuning.is_small(backend) {
             "small model"
         } else {
             "large model"
@@ -272,27 +282,33 @@ impl MyApp {
             preset_button("Automatic", Preset::Auto),
             preset_button("Small model", Preset::Small),
             preset_button("Large model", Preset::Large),
+            preset_button("Very large model", Preset::VeryLarge),
         ]
         .spacing(6);
 
         let (batch, context) = tuning.amounts(backend);
         let resolved = tuning.resolve(backend);
         let amount_row =
-            |names: [&'static str; 3], current: Amount, on: fn(Amount) -> TuneMessage| {
-                let [low, medium, high] = names;
+            |names: [&'static str; 4], current: Amount, on: fn(Amount) -> TuneMessage| {
+                let [low, medium, high, all] = names;
                 row![
                     choice_button(low, current == Amount::Low, tune(on(Amount::Low))),
                     choice_button(medium, current == Amount::Medium, tune(on(Amount::Medium))),
                     choice_button(high, current == Amount::High, tune(on(Amount::High))),
+                    choice_button(all, current == Amount::All, tune(on(Amount::All))),
                 ]
                 .spacing(6)
             };
         let mut advanced = column![
             label("Text per request: small models lose track of long requests."),
-            amount_row(["Little", "Some", "A lot"], batch, TuneMessage::SetBatch),
+            amount_row(
+                ["Little", "Some", "A lot", "Whole chapter"],
+                batch,
+                TuneMessage::SetBatch
+            ),
             label("Story context sent along: helps large models, can confuse small ones."),
             amount_row(
-                ["Short", "Medium", "Long"],
+                ["Short", "Medium", "Long", "Everything"],
                 context,
                 TuneMessage::SetContext
             ),
@@ -411,6 +427,22 @@ mod tests {
         };
         let chars = medium.resolve(AiBackend::Cloud).size.chars;
         assert!(BatchSize::LOCAL.chars < chars && chars < BatchSize::CLOUD.chars);
+    }
+
+    #[test]
+    fn the_very_large_preset_sends_whole_chapters() {
+        let huge = Tuning {
+            preset: Preset::VeryLarge,
+            ..Tuning::default()
+        };
+        for backend in [AiBackend::Local, AiBackend::Cloud] {
+            let resolved = huge.resolve(backend);
+            assert_eq!(resolved.size, BatchSize::WHOLE);
+            assert!(resolved.learn_terms && resolved.checks);
+        }
+        let json = serde_json::to_string(&huge).unwrap();
+        assert!(json.contains("very_large"));
+        assert_eq!(Tuning::from_setting(&json), huge);
     }
 
     #[test]

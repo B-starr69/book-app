@@ -676,6 +676,18 @@ impl BatchSize {
         chars: 5000,
         context_chars: 6000,
     };
+    /// For the largest models: a whole chapter at once, so the translation keeps one voice, and
+    /// all the story context there is.
+    pub const WHOLE: BatchSize = BatchSize {
+        chars: 40_000,
+        context_chars: 40_000,
+    };
+}
+
+/// The most tokens a translation reply may take: enough for every paragraph of the batch
+/// (written out at most about twice as long as the original), whatever its size.
+fn reply_tokens(source_chars: usize, paragraphs: usize) -> usize {
+    (source_chars * 2 + 64 * paragraphs).clamp(256, 4096.max(source_chars * 3 / 2))
 }
 
 /// Groups `(block index, text)` pairs into batches of roughly `size`
@@ -746,7 +758,7 @@ pub fn translation_prompt(
 
     let source_chars: usize = batch.iter().map(|(_, t)| t.chars().count()).sum();
     // Room for expansion (CJK into European languages roughly doubles in tokens).
-    let max_tokens = (source_chars * 2 + 64 * batch.len()).clamp(256, 4096);
+    let max_tokens = reply_tokens(source_chars, batch.len());
     Prompt {
         system,
         user,
@@ -1158,7 +1170,7 @@ pub fn context_translation_prompt(
     Prompt {
         system,
         user,
-        max_tokens: (source_chars * 2 + 64 * batch.len()).clamp(256, 4096),
+        max_tokens: reply_tokens(source_chars, batch.len()),
     }
 }
 
@@ -1246,7 +1258,7 @@ pub fn cleanup_prompt(
 
     let source_chars: usize = batch.iter().map(|p| p.source.chars().count()).sum();
     let draft_chars: usize = batch.iter().map(|p| p.draft.chars().count()).sum();
-    let max_tokens = ((source_chars * 2).max(draft_chars) + 64 * batch.len()).clamp(256, 4096);
+    let max_tokens = reply_tokens(source_chars.max(draft_chars / 2), batch.len());
     Prompt {
         system,
         user,

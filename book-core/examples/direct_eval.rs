@@ -200,10 +200,10 @@ async fn main() -> Result<()> {
     let count: usize = arg("--count").map_or(Ok(12), |n| n.parse())?;
 
     let model = arg("--model").unwrap_or_else(|| ASSISTANT.into());
-    let size = if arg("--size").as_deref() == Some("local") {
-        BatchSize::LOCAL
-    } else {
-        BatchSize::CLOUD
+    let size = match arg("--size").as_deref() {
+        Some("local") => BatchSize::LOCAL,
+        Some("whole") => BatchSize::WHOLE,
+        _ => BatchSize::CLOUD,
     };
     let draft = flag("--draft");
     let instructions = arg("--instructions").unwrap_or_default();
