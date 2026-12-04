@@ -33,7 +33,7 @@ async fn main() -> anyhow::Result<()> {
         .map(|(i, p)| (i, p.to_string()))
         .collect();
     let glossary = translate::parse_glossary("林雷 = Linley\n德林柯沃特 = Doehring Cowart");
-    for batch in translate::batches(&paragraphs, BatchSize::Local) {
+    for batch in translate::batches(&paragraphs, BatchSize::LOCAL) {
         let prompt = translate::translation_prompt(&batch, Some("zh"), &to, &glossary);
         let started = Instant::now();
         let reply = llm.generate(

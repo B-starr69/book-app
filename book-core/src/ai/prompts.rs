@@ -938,6 +938,12 @@ pub fn parse_character_lines(text: &str) -> Vec<CharacterNote> {
                     .iter()
                     .find_map(|separator| line.split_once(separator))
             })?;
+            // The prompt asks for (he) or (she); small models mark things they list as "(it)".
+            static THING: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"(?i)[(（]\s*it\s*[)）]").unwrap());
+            if THING.is_match(name) {
+                return None;
+            }
             let (name, original, gender) = split_name_details(name);
             let note = note.trim().trim_start_matches('*').trim();
             let not_a_name = name.is_empty()
@@ -1244,7 +1250,8 @@ mod tests {
                      - Delia（she）【迪莉娅】：a girl he meets.\n\
                      - 德林 (unknown): an old ghost.\n\
                      - Old Wang (the butcher): sells meat.\n\
-                     - Puck: a cat spirit.\n";
+                     - Puck: a cat spirit.\n\
+                     - Nightmare Spell (it): the curse that chose him.\n";
         let notes = parse_chapter_notes(reply);
         let got: Vec<_> = notes
             .characters

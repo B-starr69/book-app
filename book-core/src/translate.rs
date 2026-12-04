@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::ai::prompts::{name_words, Gender, MergedCharacter, Prompt};
+use crate::ai::prompts::{is_caseless, name_words, Gender, MergedCharacter, Prompt};
 use crate::tts::language_name;
 
 /// A chapter's translation into one language, as stored.
@@ -178,13 +178,15 @@ pub fn glossary_update(
     to: &str,
 ) -> GlossaryUpdate {
     let mut update = GlossaryUpdate::default();
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     for character in characters {
-        let term = character.spelling_in_text().trim();
-        if term.is_empty() || seen.contains(&term) {
+        // "Nightmare Spell (the)": a note the model added, which the text doesn't write.
+        let bare = bare_name(character.spelling_in_text());
+        let term = bare.as_str();
+        if term.is_empty() || seen.contains(&bare) {
             continue;
         }
-        seen.push(term);
+        seen.push(bare.clone());
         if let Some(existing) = glossary.iter().find(|e| e.term == term) {
             let learned_gender = !existing.edited
                 && existing.is_used()
@@ -291,14 +293,18 @@ pub fn parse_name_translations(
 ) -> Vec<GlossaryEntry> {
     let mut entries: Vec<GlossaryEntry> = Vec::new();
     for line in parse_glossary(reply) {
-        let term = line.term.trim_start_matches(['-', '*', ' ']).trim();
+        let term = line
+            .term
+            .trim_start_matches(['-', '*', ' '])
+            .trim_matches(['<', '>', ' '])
+            .trim();
         // "林雷 = Lin Lei = Il": a small model sometimes chains guesses; the first is the name.
         let first = line
             .translation
             .split(['=', '→'])
             .next()
             .unwrap_or_default();
-        let translation = bare_name(first.trim_matches(['*', '"', ' ']));
+        let translation = bare_name(first.trim_matches(['*', '"', '<', '>', ' ']));
         let translation = translation.as_str();
         let Some(asked) = names.iter().find(|n| n.term == term) else {
             continue;
@@ -410,15 +416,23 @@ pub fn parse_terms(
                     || c.spelling_in_text().trim().to_lowercase() == lower
             })
     };
+    // Two spellings of one term, such as its singular and plural, each mention the other.
+    let same_term = |a: &str, b: &str| mentions(a, b) && mentions(b, a);
     let mut entries: Vec<GlossaryEntry> = Vec::new();
     for line in parse_glossary(reply) {
-        let term = line
-            .term
+        // Small models copy the reply form's "<term>" brackets and the glossary's "(it)" notes.
+        let term = bare_name(&line.term)
             .trim_start_matches(['-', '*', '•', ' '])
-            .trim_matches(['*', '"', '\'', '“', '”', ' '])
+            .trim_matches(['*', '"', '\'', '“', '”', '<', '>', ' '])
             .to_string();
-        let translation = bare_name(line.translation.trim_matches(['*', '"', '“', '”', ' ']));
+        let translation = bare_name(&line.translation)
+            .trim_matches(['*', '"', '“', '”', '<', '>', ' '])
+            .to_string();
         let in_text = mentions(chapter_text, &term);
+        // In scripts with capitals a world term is written as a proper noun or recurs; an
+        // everyday word does neither. Scripts without capitals can't show it.
+        let proper = is_caseless(&term) || term.chars().any(char::is_uppercase);
+        let recurs = chapter_text.lines().filter(|l| mentions(l, &term)).count() >= 2;
         // An echo of a term in another script fails `writes_like`, so needs no check of its own.
         if term.is_empty()
             || !in_text
@@ -426,10 +440,16 @@ pub fn parse_terms(
             || term.chars().count() > 40
             || term.split_whitespace().count() > 5
             || !writes_like(&translation, to)
+            || !(proper || recurs)
+            // A phrase handed back unchanged wasn't translated; a single word may be a name.
+            || (translation == term && term.split_whitespace().count() > 1)
             || known(&term)
-            || entries
+            // "Sunny decided": a character doing something, not a term of the world.
+            || characters
                 .iter()
-                .any(|e| e.term.to_lowercase() == term.to_lowercase())
+                .any(|c| mentions(&term, c.spelling_in_text().trim()))
+            || glossary.iter().any(|e| same_term(&e.term, &term))
+            || entries.iter().any(|e| same_term(&e.term, &term))
         {
             continue;
         }
@@ -453,27 +473,34 @@ pub fn parse_terms(
     entries
 }
 
-/// How much source text one request carries. Small local models lose track of
-/// numbering in long batches; cloud models handle far more.
+/// How much text one request carries: the paragraphs to translate and the story context sent
+/// with them. Small models lose track of numbering in long batches and of long context; large
+/// ones translate better with more of both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BatchSize {
-    Local,
-    Cloud,
+pub struct BatchSize {
+    /// Characters of source text in one request.
+    pub chars: usize,
+    /// Characters of story context (summary, characters, paragraphs before) around it.
+    pub context_chars: usize,
 }
 
 impl BatchSize {
-    fn chars(self) -> usize {
-        match self {
-            BatchSize::Local => 1200,
-            BatchSize::Cloud => 5000,
-        }
-    }
+    /// For small models, such as the on-device ones.
+    pub const LOCAL: BatchSize = BatchSize {
+        chars: 1200,
+        context_chars: 1500,
+    };
+    /// For large models, such as the cloud ones.
+    pub const CLOUD: BatchSize = BatchSize {
+        chars: 5000,
+        context_chars: 6000,
+    };
 }
 
 /// Groups `(block index, text)` pairs into batches of roughly `size`
 /// characters. A paragraph longer than that goes alone.
 pub fn batches(paragraphs: &[(usize, String)], size: BatchSize) -> Vec<Vec<(usize, String)>> {
-    let limit = size.chars();
+    let limit = size.chars;
     let mut batches: Vec<Vec<(usize, String)>> = Vec::new();
     let mut current: Vec<(usize, String)> = Vec::new();
     let mut chars = 0;
@@ -604,16 +631,9 @@ pub struct CleanupContext<'a> {
     pub previous: &'a [String],
     pub characters: &'a [MergedCharacter],
     pub glossary: &'a [GlossaryEntry],
-}
-
-impl BatchSize {
-    /// Characters of context sent around a cleanup batch.
-    fn context_chars(self) -> usize {
-        match self {
-            BatchSize::Local => 1500,
-            BatchSize::Cloud => 6000,
-        }
-    }
+    /// The reader's own instructions for the translation, such as a register to use; may be
+    /// empty.
+    pub instructions: &'a str,
 }
 
 /// Splits draft paragraphs into cleanup batches by the size of their original text.
@@ -767,7 +787,7 @@ fn story_context(
             .chain(drafts)
             .any(|text| mentions(text, needle))
     };
-    let mut budget = size.context_chars();
+    let mut budget = size.context_chars;
     let take = |text: String, budget: &mut usize| -> Option<String> {
         let len = text.chars().count();
         (len <= *budget).then(|| {
@@ -874,6 +894,19 @@ fn story_context(
     user
 }
 
+/// `system` with the reader's instructions, which come after the app's and win over its style
+/// guidance, but not over the reply's form.
+fn with_instructions(system: String, context: &CleanupContext) -> String {
+    let instructions = context.instructions.trim();
+    if instructions.is_empty() {
+        return system;
+    }
+    format!(
+        "{system}\nThe reader also asks for this; follow it, keeping the reply in the same form:\n\
+         {instructions}"
+    )
+}
+
 /// The prompt that translates a batch directly, with the same story context the cleanup pass
 /// gets but no machine draft.
 pub fn context_translation_prompt(
@@ -895,7 +928,7 @@ pub fn context_translation_prompt(
          numbers, one translated paragraph per number, in the form \"[1] translation\", and \
          nothing else."
     );
-    let system = format!("{system}\n{NOTES_ARE_NOT_TEXT}");
+    let system = with_instructions(format!("{system}\n{NOTES_ARE_NOT_TEXT}"), context);
     let sources: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
     let mut user = story_context(&sources, &[], context, size);
     user.push_str(&format!("Translate these paragraphs into {target}.\n"));
@@ -954,7 +987,7 @@ pub fn cleanup_prompt(
          Reply with exactly the same numbers, one finished paragraph per number, in the form \
          \"[1] translation\", and nothing else."
     );
-    let system = format!("{system}\n{NOTES_ARE_NOT_TEXT}");
+    let system = with_instructions(format!("{system}\n{NOTES_ARE_NOT_TEXT}"), context);
 
     let sources: Vec<&str> = batch.iter().map(|p| p.source.as_str()).collect();
     let drafts: Vec<&str> = batch.iter().map(|p| p.draft.as_str()).collect();
@@ -1152,6 +1185,89 @@ pub fn looks_translated(original: &str, translation: &str, to: &str) -> bool {
     leftover * 20 < letters.len()
 }
 
+/// What's wrong with each translated paragraph of a batch, as notes for asking again: trusted
+/// glossary terms the source uses that the translation doesn't write the glossary's way (entries
+/// the reader wrote or checked), and paragraphs
+/// much shorter than the batch's others, compared with their sources, which usually means
+/// sentences were left out. Comparing within the batch needs no figures for each language.
+pub fn translation_problems(
+    batch: &[(usize, String)],
+    done: &HashMap<usize, String>,
+    glossary: &[GlossaryEntry],
+) -> HashMap<usize, Vec<String>> {
+    let mut problems: HashMap<usize, Vec<String>> = HashMap::new();
+    let ratio = |source: &str, text: &str| {
+        text.chars().count() as f32 / source.chars().count().max(1) as f32
+    };
+    let mut ratios: Vec<f32> = batch
+        .iter()
+        .filter(|(_, source)| source.chars().count() >= SHORT_CHECK_CHARS)
+        .filter_map(|(index, source)| Some(ratio(source, done.get(index)?)))
+        .collect();
+    ratios.sort_by(f32::total_cmp);
+    let usual = (ratios.len() >= 3).then(|| ratios[ratios.len() / 2]);
+    for (index, source) in batch {
+        let Some(text) = done.get(index) else {
+            continue;
+        };
+        let mut notes = Vec::new();
+        // Only entries the reader wrote or checked are held to. The assistant's own entries,
+        // names included, may be wrong (a small model spelled "Sunny" as "Sandy"), and asking
+        // again to follow one would make the translation worse.
+        let trusted = |e: &&GlossaryEntry| e.is_used() && (e.edited || !e.unchecked);
+        for entry in glossary.iter().filter(trusted) {
+            if mentions(source, &entry.term) && !mentions(text, &entry.translation) {
+                notes.push(format!(
+                    "write \"{}\" as \"{}\"",
+                    entry.term, entry.translation
+                ));
+            }
+        }
+        if let Some(usual) = usual {
+            if source.chars().count() >= SHORT_CHECK_CHARS && ratio(source, text) < usual * 0.6 {
+                notes.push("translate every sentence; the last attempt left some out".into());
+            }
+        }
+        if !notes.is_empty() {
+            problems.insert(*index, notes);
+        }
+    }
+    problems
+}
+
+/// Whether `retry` of paragraph `index` has fewer problems than what `done` holds for it.
+pub fn retry_is_better(
+    batch: &[(usize, String)],
+    done: &HashMap<usize, String>,
+    glossary: &[GlossaryEntry],
+    index: usize,
+    retry: &str,
+) -> bool {
+    let count = |done: &HashMap<usize, String>| {
+        translation_problems(batch, done, glossary)
+            .get(&index)
+            .map_or(0, Vec::len)
+    };
+    let mut with_retry = done.clone();
+    with_retry.insert(index, retry.to_string());
+    count(&with_retry) < count(done)
+}
+
+/// Paragraphs shorter than this are too short to tell a left-out sentence by length.
+const SHORT_CHECK_CHARS: usize = 120;
+
+/// `prompt` for asking again, told what was wrong the first time.
+pub fn with_problems(mut prompt: Prompt, problems: &[String]) -> Prompt {
+    if !problems.is_empty() {
+        prompt
+            .user
+            .push_str("\n\nAn earlier attempt got this wrong; this time ");
+        prompt.user.push_str(&problems.join("; "));
+        prompt.user.push('.');
+    }
+    prompt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1165,15 +1281,97 @@ mod tests {
     }
 
     #[test]
+    fn the_readers_instructions_reach_both_prompts() {
+        let batch = vec![(0, "Hello, Sunny-san.".to_string())];
+        let mut context = CleanupContext::default();
+        let plain =
+            context_translation_prompt(&batch, Some("en"), "fr", &context, BatchSize::CLOUD);
+        assert!(!plain.system.contains("The reader also asks"));
+
+        context.instructions = "  Keep honorifics like -san.\n";
+        let direct =
+            context_translation_prompt(&batch, Some("en"), "fr", &context, BatchSize::CLOUD);
+        assert!(direct
+            .system
+            .ends_with("same form:\nKeep honorifics like -san."));
+        let drafts = [DraftParagraph {
+            index: 0,
+            source: batch[0].1.clone(),
+            draft: "Bonjour, Sunny-san.".into(),
+            missing_names: vec![],
+        }];
+        let cleanup = cleanup_prompt(&drafts, Some("en"), "fr", &context, BatchSize::CLOUD);
+        assert!(cleanup.system.contains("Keep honorifics like -san."));
+    }
+
+    #[test]
+    fn problems_name_missed_terms_and_left_out_sentences() {
+        let long = |n: usize| "Sunny walked on. ".repeat(n);
+        let batch = vec![
+            (0, long(10)),
+            (1, long(10)),
+            (2, long(10)),
+            (3, "The Spell chose Sunny with a chain.".to_string()),
+        ];
+        let mut glossary = parse_glossary("Spell = Sortilège\nSunny = Sunny\nchain = corde");
+        // The assistant's guess, which the reader hasn't checked: not held to.
+        glossary[2].unchecked = true;
+        let done: HashMap<usize, String> = [
+            (0, "Sunny marcha. ".repeat(10)),
+            (1, "Sunny marcha. ".repeat(10)),
+            (2, "Sunny marcha. ".repeat(3)),
+            (3, "Le Sort choisit Sunny avec une chaîne.".to_string()),
+        ]
+        .into();
+        let problems = translation_problems(&batch, &done, &glossary);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[&2][0].contains("every sentence"));
+        assert_eq!(problems[&3], ["write \"Spell\" as \"Sortilège\""]);
+        assert!(retry_is_better(
+            &batch,
+            &done,
+            &glossary,
+            3,
+            "Le Sortilège choisit Sunny avec une chaîne."
+        ));
+        assert!(!retry_is_better(
+            &batch,
+            &done,
+            &glossary,
+            3,
+            "Le Sort choisit Sunny !"
+        ));
+        assert!(retry_is_better(
+            &batch,
+            &done,
+            &glossary,
+            2,
+            &"Sunny marcha. ".repeat(9)
+        ));
+
+        let prompt = with_problems(
+            Prompt {
+                system: String::new(),
+                user: "[1] x".into(),
+                max_tokens: 10,
+            },
+            &problems[&3],
+        );
+        assert!(prompt
+            .user
+            .ends_with("this time write \"Spell\" as \"Sortilège\"."));
+    }
+
+    #[test]
     fn batches_respect_the_size() {
         let long = "x".repeat(800);
         let paragraphs = paras(&[&long, &long, "short", &"y".repeat(3000)]);
-        let local = batches(&paragraphs, BatchSize::Local);
+        let local = batches(&paragraphs, BatchSize::LOCAL);
         let sizes: Vec<usize> = local.iter().map(Vec::len).collect();
         assert_eq!(sizes, [1, 2, 1]);
         assert_eq!(local[1][1].0, 4);
-        assert_eq!(batches(&paragraphs, BatchSize::Cloud).len(), 1);
-        assert!(batches(&[], BatchSize::Local).is_empty());
+        assert_eq!(batches(&paragraphs, BatchSize::CLOUD).len(), 1);
+        assert!(batches(&[], BatchSize::LOCAL).is_empty());
     }
 
     #[test]
@@ -1485,8 +1683,9 @@ Magus = Mage (rank)",
             previous: &previous,
             characters: &characters,
             glossary: &glossary,
+            instructions: "",
         };
-        let prompt = cleanup_prompt(&batch, Some("zh"), "fr", &context, BatchSize::Local);
+        let prompt = cleanup_prompt(&batch, Some("zh"), "fr", &context, BatchSize::LOCAL);
         let user = &prompt.user;
         assert!(user.contains("- 林雷 → Linley\n"));
         assert!(user.contains("- 德林 → Doehring\n"));
@@ -1513,8 +1712,9 @@ Magus = Mage (rank)",
             previous: &previous,
             characters: &[],
             glossary: &glossary,
+            instructions: "",
         };
-        let prompt = cleanup_prompt(&batch, None, "en", &context, BatchSize::Local);
+        let prompt = cleanup_prompt(&batch, None, "en", &context, BatchSize::LOCAL);
         let user = &prompt.user;
         assert!(user.contains("- 林雷 → Linley"));
         assert!(user.contains(&"c".repeat(600)) && user.contains(&"b".repeat(600)));
@@ -1567,7 +1767,7 @@ Magus = Mage (rank)",
             draft(1, &long, "b"),
             draft(3, "短", "c"),
         ];
-        let sizes: Vec<Vec<usize>> = draft_batches(&paragraphs, BatchSize::Local)
+        let sizes: Vec<Vec<usize>> = draft_batches(&paragraphs, BatchSize::LOCAL)
             .iter()
             .map(|b| b.iter().map(|p| p.index).collect())
             .collect();
@@ -1652,12 +1852,13 @@ Magus = Mage (rank)",
             previous: &previous,
             characters: &characters,
             glossary: &glossary,
+            instructions: "",
         };
         let batch = paras(&["林雷点了点头。"]);
         let direct =
-            context_translation_prompt(&batch, Some("zh"), "fr", &context, BatchSize::Local);
+            context_translation_prompt(&batch, Some("zh"), "fr", &context, BatchSize::LOCAL);
         let drafts = [draft(0, "林雷点了点头。", "Linley hocha la tête.")];
-        let cleanup = cleanup_prompt(&drafts, Some("zh"), "fr", &context, BatchSize::Local);
+        let cleanup = cleanup_prompt(&drafts, Some("zh"), "fr", &context, BatchSize::LOCAL);
         let context_of = |user: &str, end: &str| user[..user.find(end).unwrap()].to_string();
         assert_eq!(
             context_of(&direct.user, "Translate these"),
@@ -1704,11 +1905,12 @@ Magus = Mage (rank)",
             previous: &[],
             characters: &characters,
             glossary: &glossary,
+            instructions: "",
         };
         // "Rom" belongs to two names, so it brings in neither; "Felt" names only one person.
         let batch = paras(&["Felt glared at Rom.", "Rome is far."]);
         let user =
-            context_translation_prompt(&batch, Some("en"), "ar", &context, BatchSize::Cloud).user;
+            context_translation_prompt(&batch, Some("en"), "ar", &context, BatchSize::CLOUD).user;
         assert!(!user.contains("Old Man Rom"), "{user}");
         assert!(
             user.contains("- Felt Ashwood: female. A young thief."),
@@ -1721,7 +1923,7 @@ Magus = Mage (rank)",
             ..context
         };
         let user =
-            context_translation_prompt(&batch, Some("en"), "ar", &context, BatchSize::Cloud).user;
+            context_translation_prompt(&batch, Some("en"), "ar", &context, BatchSize::CLOUD).user;
         assert!(
             user.contains("- Rom = Old Man Rom → العجوز روم\n"),
             "{user}"
@@ -1731,14 +1933,15 @@ Magus = Mage (rank)",
         // Only whole words count: "Rome" is not "Rom".
         let batch = paras(&["Rome is far."]);
         let user =
-            context_translation_prompt(&batch, Some("en"), "ar", &context, BatchSize::Cloud).user;
+            context_translation_prompt(&batch, Some("en"), "ar", &context, BatchSize::CLOUD).user;
         assert!(!user.contains("Old Man Rom"), "{user}");
     }
 
     #[test]
     fn terms_come_back_new_real_and_in_the_targets_letters() {
         let chapter = "Felt called him \"employer\" again. The loot cellar stood in the slums \
-                       of Lugunica. 王都 was far.";
+                       of Lugunica. 王都 was far.\n\
+                       Her employer paid in the loot cellar, out of the slum.";
         let glossary = parse_glossary("Lugunica = لوغونيكا");
         let characters = [noted("Felt", "", Gender::Female, "A thief.")];
         let prompt = terms_prompt(chapter, &glossary, &characters, "ar");
@@ -1752,6 +1955,7 @@ Magus = Mage (rank)",
                      loot cellar = قبو الغنائم (place)\n\
                      Lugunica = لوغونيكا\n\
                      Felt = فيلت\n\
+                     Felt called = فيلت نادت\n\
                      slum = الأحياء الفقيرة\n\
                      dragon = تنين\n\
                      cellar = Cellar\n\
@@ -1778,6 +1982,24 @@ Magus = Mage (rank)",
             terms[1].context,
             "Felt called him \"employer\" again. The loot cellar stood in the slums of Lugunica. 王都 was far."
         );
+
+        // A lowercase word said once is an everyday word; a proper noun said once is kept.
+        // Copied "<term>" brackets and "(it)" notes are dropped, and a plural of a known term
+        // is the same term.
+        let spell = "The Nightmare Spell chose him. The tea was bitter.\n\
+                       First Nightmares are hard. The First Nightmare began.";
+        let glossary = parse_glossary("First Nightmare = الكابوس الأول");
+        let reply = "<Nightmare Spell> (it) = <تعويذة الكابوس>\n\
+                     bitter = مر\n\
+                     First Nightmares = الكوابيس الأولى";
+        let terms = parse_terms(reply, spell, &glossary, &[], "ar");
+        let pairs: Vec<(&str, &str)> = terms
+            .iter()
+            .map(|e| (e.term.as_str(), e.translation.as_str()))
+            .collect();
+        assert_eq!(pairs, [("Nightmare Spell", "تعويذة الكابوس")]);
+        let echo = parse_terms("Nightmare Spell = Nightmare Spell", spell, &[], &[], "fr");
+        assert!(echo.is_empty());
 
         // Chinese terms are found without spaces around them.
         let terms = parse_terms("王都 = العاصمة الملكية", chapter, &[], &[], "ar");

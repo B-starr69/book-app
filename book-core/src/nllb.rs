@@ -654,8 +654,9 @@ mod engine {
                     previous: &[],
                     characters: &characters,
                     glossary: &glossary,
+                    instructions: "",
                 };
-                let prompt = cleanup_prompt(&batch, Some("zh"), to, &context, BatchSize::Local);
+                let prompt = cleanup_prompt(&batch, Some("zh"), to, &context, BatchSize::LOCAL);
                 let reply = llm
                     .generate(
                         &prompt.system,

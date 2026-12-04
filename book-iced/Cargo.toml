@@ -9,6 +9,7 @@ book-core = { path = "../book-core", default-features = false }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync"] }
 
 anyhow = "1.0"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rodio = "0.19"
 hound = "3.5"

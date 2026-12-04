@@ -15,7 +15,7 @@ use book_core::nllb::{self, NllbModel};
 use book_core::translate::{self, BatchSize, ChapterTranslation, GlossaryEntry};
 use book_core::tts::{LANGUAGES, detect_language, format_size, language_name};
 use iced::widget::{
-    button, column, container, pick_list, progress_bar, row, text, text_editor, toggler,
+    button, column, container, pick_list, progress_bar, row, scrollable, text, text_editor, toggler,
 };
 use iced::{Alignment, Element, Length, Task};
 use tokio::sync::mpsc::UnboundedSender;
@@ -28,6 +28,7 @@ use crate::theme;
 use super::ai::{AiBackend, AiMessage, Engine, StoryContext, generate_text};
 use super::listing::{primary_button, secondary_button};
 use super::tts::tts_block_text;
+use super::tuning::{SETTING_INSTRUCTIONS, SETTING_TUNING, TuneMessage, Tuning};
 use super::{Message, MyApp};
 
 const SETTING_TARGET: &str = "translation.target";
@@ -131,6 +132,12 @@ pub struct TranslationState {
     glossary_filling: bool,
     /// What the last fill from the character notes did, or why it failed.
     glossary_status: Option<String>,
+    /// How the assistant translates; see `tuning`.
+    pub tuning: Tuning,
+    pub show_tuning: bool,
+    /// The reader's instructions being edited, and as saved, which translations use.
+    pub instructions: text_editor::Content,
+    pub instructions_saved: String,
 }
 
 /// What to do once the on-device model has loaded.
@@ -175,7 +182,10 @@ pub enum TranslationMessage {
         target: Option<String>,
         mode: Option<String>,
         auto_books: Option<String>,
+        tuning: Option<String>,
+        instructions: Option<String>,
     },
+    Tune(TuneMessage),
     TogglePanel,
     ClosePanel,
     SetTarget(TargetLanguage),
@@ -239,6 +249,8 @@ impl MyApp {
                     target: get(SETTING_TARGET).await,
                     mode: get(SETTING_MODE).await,
                     auto_books: get(SETTING_AUTO_BOOKS).await,
+                    tuning: get(SETTING_TUNING).await,
+                    instructions: get(SETTING_INSTRUCTIONS).await,
                 }
             },
             Message::Translation,
@@ -574,10 +586,7 @@ impl MyApp {
             Ok(engine) => engine,
             Err(task) => return task,
         };
-        let size = match self.ai.backend {
-            AiBackend::Local => BatchSize::Local,
-            AiBackend::Cloud => BatchSize::Cloud,
-        };
+        let tuned = self.translation.tuning.resolve(self.ai.backend);
         let draft_id = drafter.as_ref().map_or(DIRECT, |d| d.model.id);
         let engine_id = format!("{PIPELINE_V1}{draft_id}+{}", self.engine_id());
         let story = self.translation_context();
@@ -615,7 +624,10 @@ impl MyApp {
         self.translation.drafts = Some((key.clone(), HashMap::new()));
         let job = TranslationJob {
             engine,
-            size,
+            size: tuned.size,
+            learn_terms: tuned.learn_terms,
+            checks: tuned.checks,
+            instructions: self.translation_instructions(),
             drafter,
             db: self.database.clone(),
             from: self.translation.source_language.clone(),
@@ -757,7 +769,16 @@ impl MyApp {
                 target,
                 mode,
                 auto_books,
+                tuning,
+                instructions,
             } => {
+                if let Some(json) = tuning {
+                    self.translation.tuning = Tuning::from_setting(&json);
+                }
+                if let Some(text) = instructions {
+                    self.translation.instructions = text_editor::Content::with_text(&text);
+                    self.translation.instructions_saved = text;
+                }
                 self.translation.target = target
                     .filter(|t| LANGUAGES.iter().any(|(c, _)| c == t))
                     .unwrap_or_else(system_language);
@@ -769,6 +790,7 @@ impl MyApp {
                 }
                 Task::none()
             }
+            TranslationMessage::Tune(message) => self.update_tuning(message),
             TranslationMessage::TogglePanel => {
                 self.translation.show_panel = !self.translation.show_panel;
                 if self.translation.show_panel {
@@ -1379,9 +1401,10 @@ impl MyApp {
         if self.drafts_first() {
             body = body.push(self.render_nllb_models());
         }
+        body = body.push(self.render_tuning());
         body = body.push(text(engine_note).size(11).color(theme::TEXT_SLATE_500));
 
-        let card = container(body)
+        let card = container(scrollable(body))
             .width(if is_mobile {
                 Length::Fill
             } else {
@@ -1532,7 +1555,7 @@ impl MyApp {
 }
 
 /// A small toggle-style button for one of several choices.
-fn choice_button(
+pub(super) fn choice_button(
     label: &'static str,
     selected: bool,
     on_press: Message,
@@ -1667,6 +1690,12 @@ struct TranslationJob {
     /// The reading assistant, which reads the chapter and polishes the drafts.
     engine: Engine,
     size: BatchSize,
+    /// Whether the assistant adds the chapter's world terms to the glossary.
+    learn_terms: bool,
+    /// Whether each translated paragraph is checked and asked again when it fails.
+    checks: bool,
+    /// The reader's own instructions, added to every translation prompt.
+    instructions: String,
     /// Makes the drafts the on-device assistant polishes; a cloud one translates directly.
     drafter: Option<Drafter>,
     db: Option<Arc<book_core::Database>>,
@@ -1840,7 +1869,7 @@ impl TranslationJob {
         let Some(db) = &self.db else {
             return Ok(glossary);
         };
-        if self.size != BatchSize::Cloud || self.chapter_text.trim().is_empty() {
+        if !self.learn_terms || self.chapter_text.trim().is_empty() {
             return Ok(glossary);
         }
         self.stage(tx, Stage::Glossary);
@@ -1991,7 +2020,9 @@ impl TranslationJob {
                 .clone()
                 .or_else(|| detect_language(&texts.join(" ")).map(str::to_string))
                 .unwrap_or_else(|| "en".to_string());
-            let mut done = self.translate_batch(&batch, story, glossary, &from).await?;
+            let mut done = self
+                .translate_batch(&batch, story, glossary, &from, &[])
+                .await?;
             if batch.len() > 1 {
                 for paragraph in &batch {
                     if let std::collections::hash_map::Entry::Vacant(slot) = done.entry(paragraph.0)
@@ -1999,7 +2030,10 @@ impl TranslationJob {
                         // A paragraph that fails again on its own only counts as failed;
                         // stopping is the only error that ends the chapter here.
                         let alone = std::slice::from_ref(paragraph);
-                        match self.translate_batch(alone, story, glossary, &from).await {
+                        match self
+                            .translate_batch(alone, story, glossary, &from, &[])
+                            .await
+                        {
                             Ok(mut retried) => {
                                 if let Some(text) = retried.remove(&paragraph.0) {
                                     slot.insert(text);
@@ -2011,6 +2045,34 @@ impl TranslationJob {
                             Err(_) => {}
                         }
                     }
+                }
+            }
+            // Checks, and one more try on its own for each paragraph that fails them, kept
+            // only if it does better.
+            let problems = if self.checks {
+                translate::translation_problems(&batch, &done, glossary)
+            } else {
+                HashMap::new()
+            };
+            for (index, notes) in problems {
+                let alone: Vec<(usize, String)> =
+                    batch.iter().filter(|(i, _)| *i == index).cloned().collect();
+                match self
+                    .translate_batch(&alone, story, glossary, &from, &notes)
+                    .await
+                {
+                    Ok(mut retried) => {
+                        let better = retried.remove(&index).filter(|text| {
+                            translate::retry_is_better(&batch, &done, glossary, index, text)
+                        });
+                        if let Some(text) = better {
+                            done.insert(index, text);
+                        }
+                    }
+                    Err(error) if error.contains(&book_core::ai::Cancelled.to_string()) => {
+                        return Err(error);
+                    }
+                    Err(_) => {}
                 }
             }
             failed += batch.len() - done.len();
@@ -2026,13 +2088,15 @@ impl TranslationJob {
         Ok(())
     }
 
-    /// One request to the assistant to translate `batch` with the story context.
+    /// One request to the assistant to translate `batch` with the story context, told about
+    /// `problems` an earlier attempt had.
     async fn translate_batch(
         &self,
         batch: &[(usize, String)],
         story: &ChapterStory,
         glossary: &[GlossaryEntry],
         from: &str,
+        problems: &[String],
     ) -> Result<HashMap<usize, String>, String> {
         let to = &self.key.3;
         let previous = self.polished_before(batch[0].0);
@@ -2041,9 +2105,12 @@ impl TranslationJob {
             previous: &previous,
             characters: &story.characters,
             glossary,
+            instructions: &self.instructions,
         };
-        let prompt =
-            translate::context_translation_prompt(batch, Some(from), to, &context, self.size);
+        let prompt = translate::with_problems(
+            translate::context_translation_prompt(batch, Some(from), to, &context, self.size),
+            problems,
+        );
         let reply = generate_text(self.engine.clone(), prompt, self.cancel.clone()).await?;
         Ok(translate::parse_direct(&reply, batch, to))
     }
@@ -2063,6 +2130,7 @@ impl TranslationJob {
             previous: &previous,
             characters: &story.characters,
             glossary,
+            instructions: &self.instructions,
         };
         let prompt = translate::cleanup_prompt(drafts, Some(from), to, &context, self.size);
         let reply = generate_text(self.engine.clone(), prompt, self.cancel.clone()).await?;
@@ -2515,7 +2583,10 @@ mod tests {
         chapter_key.3 = "fr".to_string();
         let job = TranslationJob {
             engine: Engine::Local(Arc::new(llm)),
-            size: BatchSize::Local,
+            size: BatchSize::LOCAL,
+            learn_terms: false,
+            checks: true,
+            instructions: String::new(),
             drafter: Some(Drafter {
                 engine: Arc::new(nllb::NllbEngine::new()),
                 model: draft_model(nllb::MODELS).expect("an NLLB model"),
@@ -2597,7 +2668,10 @@ mod tests {
         chapter_key.3 = "ar".to_string();
         let job = TranslationJob {
             engine: Engine::Cloud(config),
-            size: BatchSize::Cloud,
+            size: BatchSize::CLOUD,
+            learn_terms: true,
+            checks: true,
+            instructions: String::new(),
             drafter: None,
             db: Some(db.clone()),
             from: Some("en".into()),

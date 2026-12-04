@@ -115,8 +115,8 @@ impl Assistant {
 
     fn size(&self) -> BatchSize {
         match self {
-            Assistant::Local(_) => BatchSize::Local,
-            Assistant::Cloud(..) => BatchSize::Cloud,
+            Assistant::Local(_) => BatchSize::LOCAL,
+            Assistant::Cloud(..) => BatchSize::CLOUD,
         }
     }
 }
@@ -446,6 +446,7 @@ fn main() -> Result<()> {
                 previous: &previous,
                 characters: &characters,
                 glossary: &glossary,
+                instructions: "",
             };
             let prompt = translate::cleanup_prompt(drafts, Some(from), to, &context, size);
             anyhow::Ok(translate::parse_cleanup(
@@ -494,6 +495,7 @@ fn main() -> Result<()> {
                     previous: &previous,
                     characters: &characters,
                     glossary: &glossary,
+                    instructions: "",
                 };
                 translate::context_translation_prompt(batch, Some(from), to, &context, size)
             };

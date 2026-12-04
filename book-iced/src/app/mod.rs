@@ -21,6 +21,7 @@ mod search;
 mod settings;
 mod translation;
 mod tts;
+mod tuning;
 mod voices;
 
 pub use reader::ReaderShortcut;
