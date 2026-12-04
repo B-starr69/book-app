@@ -795,6 +795,7 @@ impl MyApp {
                 self.translation.show_panel = !self.translation.show_panel;
                 if self.translation.show_panel {
                     self.show_tts_panel = false;
+                    self.show_reader_settings = false;
                     self.ai.show_panel = false;
                 }
                 Task::none()
@@ -1528,17 +1529,22 @@ impl MyApp {
         size: f32,
         color: iced::Color,
     ) -> Element<'a, Message> {
-        let (size, font) = match block {
+        let style = &self.reader_style;
+        let (size, font, line_height) = match block {
             ReaderBlock::Heading(_, level) => (
                 size + if *level <= 2 { 6.0 } else { 2.0 },
-                iced::Font {
-                    weight: iced::font::Weight::Bold,
-                    ..Default::default()
-                },
+                style.font.bold(),
+                1.3,
             ),
-            _ => (size, iced::Font::default()),
+            _ => (size, style.font.font(), style.spacing.line_height()),
         };
-        let translated_text = text(translated).size(size).color(color).font(font);
+        let translated_text = text(translated)
+            .size(size)
+            .color(color)
+            .font(font)
+            .line_height(line_height)
+            .align_x(style.alignment())
+            .width(Length::Fill);
         if self.translation.mode != ShowMode::Bilingual {
             return translated_text.into();
         }
@@ -1546,8 +1552,9 @@ impl MyApp {
             translated_text,
             text(tts_block_text(block))
                 .size(size - 3.0)
-                .color(theme::TEXT_SLATE_500)
-                .font(font),
+                .color(style.palette().muted)
+                .font(font)
+                .line_height(line_height),
         ]
         .spacing(4)
         .into()

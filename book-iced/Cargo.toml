@@ -18,6 +18,8 @@ crossbeam = "0.8"
 # Pin one TLS crypto backend for every reqwest/rustls user in the process.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 regex = "1.10"
+# Same version iced uses: finds which serif and monospace fonts are installed.
+fontdb = "0.23"
 rfd = "0.15"
 
 [features]

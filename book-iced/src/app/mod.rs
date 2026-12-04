@@ -17,6 +17,7 @@ mod library;
 mod listing;
 mod nav;
 mod reader;
+mod reader_style;
 mod search;
 mod settings;
 mod translation;
@@ -25,6 +26,7 @@ mod tuning;
 mod voices;
 
 pub use reader::ReaderShortcut;
+pub use reader_style::warm_up_fonts;
 pub use settings::{SavedPreferences, SettingsSection};
 pub use tts::{TtsPrefetch, TtsRequest};
 
@@ -150,6 +152,7 @@ pub enum Message {
     Voices(voices::VoiceMessage),
     Storage(downloads::StorageMessage),
     Translation(translation::TranslationMessage),
+    ReaderStyle(reader_style::ReaderStyleMessage),
     TtsBlockFinished {
         generation: usize,
         block: usize,
@@ -211,6 +214,9 @@ pub struct MyApp {
     /// Why the last book or chapter failed to load, until dismissed.
     pub load_error: Option<String>,
     pub reader_font_size: f32,
+    /// Font, page colours and layout of the reader.
+    pub reader_style: reader_style::ReaderStyle,
+    pub show_reader_settings: bool,
     /// Height of the reader's text area, for scrolling a page at a time.
     pub reader_viewport_height: f32,
     pub loading_text: Option<String>,
@@ -306,6 +312,8 @@ impl MyApp {
             is_loading_chapter: false,
             load_error: None,
             reader_font_size: reader::DEFAULT_FONT_SIZE,
+            reader_style: Default::default(),
+            show_reader_settings: false,
             reader_viewport_height: 600.0,
             loading_text: None,
             show_book_menu: false,
@@ -394,6 +402,7 @@ impl MyApp {
             Message::Voices(message) => self.update_voices(message),
             Message::Storage(message) => self.update_storage(message),
             Message::Translation(message) => self.update_translation(message),
+            Message::ReaderStyle(message) => self.update_reader_style(message),
             Message::WindowCloseRequested(id) => {
                 if let Some(manager) = &self.tts_manager {
                     manager.stop();

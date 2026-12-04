@@ -112,6 +112,11 @@ pub struct SavedPreferences {
     tts_voice: Option<String>,
     tts_speed: Option<String>,
     tts_voices_by_language: Option<String>,
+    reader_font: Option<String>,
+    reader_theme: Option<String>,
+    reader_spacing: Option<String>,
+    reader_width: Option<String>,
+    reader_justify: Option<String>,
 }
 
 impl MyApp {
@@ -128,6 +133,11 @@ impl MyApp {
                     tts_voice: get(super::tts::SETTING_TTS_VOICE).await,
                     tts_speed: get(super::tts::SETTING_TTS_SPEED).await,
                     tts_voices_by_language: get(super::tts::SETTING_TTS_VOICES_BY_LANGUAGE).await,
+                    reader_font: get(super::reader_style::SETTING_FONT).await,
+                    reader_theme: get(super::reader_style::SETTING_THEME).await,
+                    reader_spacing: get(super::reader_style::SETTING_SPACING).await,
+                    reader_width: get(super::reader_style::SETTING_WIDTH).await,
+                    reader_justify: get(super::reader_style::SETTING_JUSTIFY).await,
                 }
             },
             Message::PreferencesLoaded,
@@ -141,6 +151,13 @@ impl MyApp {
         {
             self.reader_font_size = size;
         }
+        self.reader_style = super::reader_style::ReaderStyle::from_saved(
+            saved.reader_font.as_deref(),
+            saved.reader_theme.as_deref(),
+            saved.reader_spacing.as_deref(),
+            saved.reader_width.as_deref(),
+            saved.reader_justify.as_deref(),
+        );
         self.apply_saved_tts(
             saved.tts_provider.as_deref(),
             saved.tts_voice,
@@ -476,8 +493,23 @@ mod tests {
             tts_voice: Some("nova".to_string()),
             tts_speed: Some("1.5".to_string()),
             tts_voices_by_language: Some(r#"{"fr":"vits-piper-fr_FR-siwis-medium#0"}"#.to_string()),
+            reader_font: Some("serif".to_string()),
+            reader_theme: Some("sepia".to_string()),
+            reader_spacing: Some("relaxed".to_string()),
+            reader_width: Some("narrow".to_string()),
+            reader_justify: Some("true".to_string()),
         });
         assert_eq!(app.reader_font_size, 20.0);
+        assert_eq!(
+            app.reader_style,
+            super::super::reader_style::ReaderStyle {
+                font: super::super::reader_style::ReaderFont::Serif,
+                theme: super::super::reader_style::ReaderTheme::Sepia,
+                spacing: super::super::reader_style::LineSpacing::Relaxed,
+                width: super::super::reader_style::TextWidth::Narrow,
+                justify: true,
+            }
+        );
         assert_eq!(
             app.tts_voices_by_language.get("fr").map(String::as_str),
             Some("vits-piper-fr_FR-siwis-medium#0")

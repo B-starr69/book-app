@@ -226,6 +226,7 @@ impl MyApp {
             Message::ToggleTtsPanel => {
                 self.show_tts_panel = !self.show_tts_panel;
                 if self.show_tts_panel {
+                    self.show_reader_settings = false;
                     self.ai.show_panel = false;
                     self.translation.show_panel = false;
                     self.refresh_tts_voices();

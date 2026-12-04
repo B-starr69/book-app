@@ -10,6 +10,7 @@ use crate::helpers::{bold_text, space_fill_x, space_y};
 use crate::icons::{Icon, icon, icon_label};
 use crate::theme;
 
+use super::reader_style::{ReaderStyle, page_scrollbar};
 use super::{Message, MyApp, TtsState, same_book};
 
 const READER_SCROLL_ID: &str = "reader_scroll";
@@ -87,41 +88,28 @@ fn reader_span<'a>(
     character: Option<&str>,
     text_color: iced::Color,
     size: f32,
+    style: &ReaderStyle,
 ) -> iced::widget::text::Span<'a, String> {
     use crate::html_parser::ReaderSpan;
 
+    let palette = style.palette();
     let (content, color, font) = match source {
-        ReaderSpan::Text(t) => (t, text_color, iced::Font::default()),
-        ReaderSpan::Bold(t) => (
-            t,
-            theme::TEXT_SLATE_50,
-            iced::Font {
-                weight: iced::font::Weight::Bold,
-                ..Default::default()
-            },
-        ),
-        ReaderSpan::Italic(t) => (
-            t,
-            text_color,
-            iced::Font {
-                style: iced::font::Style::Italic,
-                ..Default::default()
-            },
-        ),
+        ReaderSpan::Text(t) => (t, text_color, style.font.font()),
+        ReaderSpan::Bold(t) => (t, palette.strong, style.font.bold()),
+        ReaderSpan::Italic(t) => (t, text_color, style.font.italic()),
         ReaderSpan::BoldItalic(t) => (
             t,
-            theme::TEXT_SLATE_50,
+            palette.strong,
             iced::Font {
-                weight: iced::font::Weight::Bold,
                 style: iced::font::Style::Italic,
-                ..Default::default()
+                ..style.font.bold()
             },
         ),
     };
     let piece = span(content.clone()).size(size).font(font);
     match character {
         Some(name) => piece
-            .color(theme::ACCENT_INDIGO_400)
+            .color(palette.accent)
             .underline(true)
             .link(name.to_string()),
         None => piece.color(color),
@@ -248,6 +236,9 @@ impl MyApp {
                 // Close whatever is on top of the text before leaving it.
                 if self.ai.open_character.is_some() {
                     self.ai.open_character = None;
+                    Task::none()
+                } else if self.show_reader_settings {
+                    self.show_reader_settings = false;
                     Task::none()
                 } else if self.show_tts_panel {
                     self.show_tts_panel = false;
@@ -504,24 +495,6 @@ impl MyApp {
         }
     }
 
-    fn render_font_size_controls(&self) -> Element<'_, Message> {
-        let size = self.reader_font_size;
-        let step = |label: &'static str, target: f32| {
-            let enabled = FONT_SIZE_RANGE.contains(&target);
-            button(bold_text(label).size(12).color(if enabled {
-                theme::TEXT_SLATE_50
-            } else {
-                theme::TEXT_SLATE_500
-            }))
-            .on_press_maybe(enabled.then_some(Message::SetReaderFontSize(target)))
-            .padding([8, 10])
-            .style(theme::secondary_button)
-        };
-        row![step("A−", size - 1.0), step("A+", size + 1.0)]
-            .spacing(4)
-            .into()
-    }
-
     pub(super) fn render_reader<'a>(
         &'a self,
         chapter: &'a book_core::models::Chapter,
@@ -562,10 +535,14 @@ impl MyApp {
             .spacing(12)
             .width(Length::Fill);
 
-        let mut reader_column = column![].spacing(16).width(Length::Fill);
+        let style = &self.reader_style;
+        let palette = style.palette();
         // Headings and the title grow along with the text.
         let font_delta = self.reader_font_size - DEFAULT_FONT_SIZE;
         let body_size = self.reader_font_size - if is_mobile { 1.0 } else { 0.0 };
+        let mut reader_column = column![]
+            .spacing(body_size * style.spacing.paragraph_gap())
+            .width(Length::Fill);
 
         for (idx, block) in blocks.iter().enumerate() {
             let is_active_tts = self.active_tts_block == Some(idx);
@@ -577,11 +554,11 @@ impl MyApp {
                 {
                     // A draft still waiting to be polished shows dimmed.
                     let color = if self.is_draft_block(idx) {
-                        theme::TEXT_SLATE_500
+                        palette.muted
                     } else if is_active_tts {
-                        theme::TEXT_SLATE_50
+                        palette.strong
                     } else {
-                        theme::TEXT_SLATE_200
+                        palette.text
                     };
                     self.render_translated_block(
                         block,
@@ -592,25 +569,33 @@ impl MyApp {
                 }
                 crate::html_parser::ReaderBlock::Paragraph(spans) => {
                     let text_color = if is_active_tts {
-                        theme::TEXT_SLATE_50
+                        palette.strong
                     } else {
-                        theme::TEXT_SLATE_200
+                        palette.text
                     };
                     let linked = self.ai.linked_blocks.get(idx).filter(|l| !l.is_empty());
                     let spans_vec: Vec<iced::widget::text::Span<'_, String>> = match linked {
                         Some(linked) => linked
                             .iter()
                             .map(|l| {
-                                reader_span(&l.span, l.character.as_deref(), text_color, body_size)
+                                reader_span(
+                                    &l.span,
+                                    l.character.as_deref(),
+                                    text_color,
+                                    body_size,
+                                    style,
+                                )
                             })
                             .collect(),
                         None => spans
                             .iter()
-                            .map(|s| reader_span(s, None, text_color, body_size))
+                            .map(|s| reader_span(s, None, text_color, body_size, style))
                             .collect(),
                     };
                     rich_text(spans_vec)
-                        .line_height(1.6)
+                        .line_height(style.spacing.line_height())
+                        .align_x(style.alignment())
+                        .width(Length::Fill)
                         .on_link_click(|name: String| {
                             Message::Ai(super::ai::AiMessage::OpenCharacter(name))
                         })
@@ -628,11 +613,9 @@ impl MyApp {
                     };
                     text(t.clone())
                         .size(size + font_delta)
-                        .color(theme::TEXT_SLATE_50)
-                        .font(iced::Font {
-                            weight: iced::font::Weight::Bold,
-                            ..Default::default()
-                        })
+                        .line_height(1.3)
+                        .color(palette.strong)
+                        .font(style.font.bold())
                         .into()
                 }
                 crate::html_parser::ReaderBlock::Image(url) => {
@@ -664,10 +647,10 @@ impl MyApp {
                     container(block_element)
                         .padding(12)
                         .width(Length::Fill)
-                        .style(|_| container::Style {
-                            background: Some(iced::Background::Color(theme::ACCENT_INDIGO_MUTED)),
+                        .style(move |_| container::Style {
+                            background: Some(iced::Background::Color(palette.highlight)),
                             border: iced::Border {
-                                color: theme::ACCENT_INDIGO_500,
+                                color: palette.accent,
                                 width: 1.0,
                                 radius: 10.0.into(),
                             },
@@ -750,11 +733,13 @@ impl MyApp {
                 .into()
         };
 
-        let title_header = bold_text(&chapter.title)
-            .size(if is_mobile { 18.0 } else { 24.0 } + font_delta)
-            .color(theme::TEXT_SLATE_50);
+        let title_header = text(&chapter.title)
+            .size(if is_mobile { 20.0 } else { 26.0 } + font_delta)
+            .line_height(1.3)
+            .font(style.font.bold())
+            .color(palette.strong);
 
-        // Center reader text container on PC (optimal reading width max 780px)
+        // A comfortable line length, centred on wide windows.
         let reader_scroll_body = container(
             column![
                 title_header,
@@ -766,7 +751,11 @@ impl MyApp {
             ]
             .width(Length::Fill),
         )
-        .max_width(760.0)
+        .max_width(if is_mobile {
+            f32::INFINITY
+        } else {
+            style.width.max_width()
+        })
         .width(Length::Fill)
         .padding(if is_mobile { [16, 14] } else { [36, 24] });
 
@@ -774,7 +763,7 @@ impl MyApp {
             row![
                 back_btn,
                 space_fill_x(),
-                self.render_font_size_controls(),
+                self.render_reader_style_button(),
                 self.render_ai_toggle_button(),
                 self.render_translate_button(),
                 tts_toggle_btn
@@ -803,21 +792,24 @@ impl MyApp {
             )
             .id(iced::widget::Id::new(READER_SCROLL_ID))
             .on_scroll(Message::ReaderScrolled)
+            .style(page_scrollbar(palette))
             .height(Length::Fill),
         ];
 
         let reader_view = container(content_col)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::BG_SLATE_900)),
+            .style(move |_| container::Style {
+                background: Some(iced::Background::Color(palette.background)),
                 ..Default::default()
             });
 
         // Always a stack, even with nothing on top: swapping the root widget would discard the
         // reader's scroll position every time a panel or card opens.
         let mut layers = stack![reader_view];
-        if self.show_tts_panel {
+        if self.show_reader_settings {
+            layers = layers.push(self.render_reader_style_overlay(is_mobile));
+        } else if self.show_tts_panel {
             let card_header = row![
                 row![
                     icon(Icon::Headphones, 17.0, theme::ACCENT_INDIGO_400),

@@ -17,6 +17,7 @@ fn get_theme(_app: &MyApp) -> iced::Theme {
 pub fn main() -> iced::Result {
     // rustls refuses to pick a crypto backend on its own when several are compiled in.
     let _ = rustls::crypto::ring::default_provider().install_default();
+    app::warm_up_fonts();
     iced::application(MyApp::new, MyApp::update, MyApp::view)
         .title("Novel Reader")
         .theme(get_theme)

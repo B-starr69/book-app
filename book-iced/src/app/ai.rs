@@ -667,6 +667,7 @@ impl MyApp {
                 self.ai.show_panel = !self.ai.show_panel;
                 if self.ai.show_panel {
                     self.show_tts_panel = false;
+                    self.show_reader_settings = false;
                     self.translation.show_panel = false;
                     return Task::batch([self.load_book_notes(), self.auto_refresh()]);
                 }

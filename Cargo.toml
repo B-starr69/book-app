@@ -3,3 +3,7 @@ resolver = "2"
 members = [
     "book-core"
     , "book-iced"]
+
+# Grow the glyph atlas before evicting glyphs; see vendor/cryoglyph/src/text_atlas.rs.
+[patch.crates-io]
+cryoglyph = { path = "vendor/cryoglyph" }
