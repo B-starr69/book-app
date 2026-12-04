@@ -95,6 +95,22 @@ pub const MODELS: &[ModelInfo] = &[
         size_bytes: 2_489_894_016,
     },
     ModelInfo {
+        id: "gemma4-e2b",
+        name: "Gemma 4 E2B",
+        description: "Newest Gemma, small and fast; not tried here yet.",
+        url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf",
+        file_name: "gemma-4-E2B-it-Q4_K_M.gguf",
+        size_bytes: 3_106_738_272,
+    },
+    ModelInfo {
+        id: "gemma4-e4b",
+        name: "Gemma 4 E4B",
+        description: "Newest Gemma, likely the best quality here; needs 8 GB of memory or more.",
+        url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf",
+        file_name: "gemma-4-E4B-it-Q4_K_M.gguf",
+        size_bytes: 4_977_171_584,
+    },
+    ModelInfo {
         id: "qwen3-4b-2507",
         name: "Qwen3 4B",
         description: "Newer and stronger, in other languages too; a little slower.",
