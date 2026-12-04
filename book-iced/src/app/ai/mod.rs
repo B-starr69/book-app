@@ -282,7 +282,9 @@ impl Default for AiState {
 
 impl AiState {
     pub(super) fn model(&self) -> &'static ModelInfo {
-        ai::model_info(&self.model_id).unwrap_or(&ai::MODELS[0])
+        ai::model_info(&self.model_id)
+            .or_else(|| ai::model_info(ai::DEFAULT_MODEL_ID))
+            .unwrap_or(&ai::MODELS[0])
     }
 }
 

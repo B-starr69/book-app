@@ -79,6 +79,22 @@ pub const DEFAULT_MODEL_ID: &str = "qwen2.5-3b";
 
 pub const MODELS: &[ModelInfo] = &[
     ModelInfo {
+        id: "qwen3-4b-2507",
+        name: "Qwen3 4B",
+        description: "Newer and stronger, in other languages too; a little slower.",
+        url: "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        file_name: "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        size_bytes: 2_497_281_120,
+    },
+    ModelInfo {
+        id: "gemma3-4b",
+        name: "Gemma 3 4B",
+        description: "Strong in many languages, a good pick for translation; a little slower.",
+        url: "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf",
+        file_name: "gemma-3-4b-it-Q4_K_M.gguf",
+        size_bytes: 2_489_894_016,
+    },
+    ModelInfo {
         id: "qwen2.5-3b",
         name: "Qwen2.5 3B",
         description: "Best balance of quality and speed.",
