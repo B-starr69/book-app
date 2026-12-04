@@ -1145,6 +1145,7 @@ pub fn context_translation_prompt(
     let system = with_instructions(format!("{system}\n{NOTES_ARE_NOT_TEXT}"), context);
     let sources: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
     let mut user = story_context(&sources, &[], context, size);
+    user.push_str(&title_marks_note(&sources, target));
     user.push_str(&format!("Translate these paragraphs into {target}.\n"));
     for (n, (_, text)) in batch.iter().enumerate() {
         user.push_str(&format!("[{}] {}\n", n + 1, text.replace('\n', " ")));
@@ -1159,6 +1160,23 @@ pub fn context_translation_prompt(
         user,
         max_tokens: (source_chars * 2 + 64 * batch.len()).clamp(256, 4096),
     }
+}
+
+/// When the original marks titles with "<<…>>", as text converted from Chinese 《…》 often
+/// does: models copy the marks as they are unless told what they stand for.
+fn title_marks_note(sources: &[&str], target: &str) -> String {
+    let marked = sources.iter().any(|text| {
+        text.find("<<")
+            .is_some_and(|start| text[start..].contains(">>"))
+    });
+    if !marked {
+        return String::new();
+    }
+    format!(
+        "The original writes \"<<\" and \">>\" around titles (of books, techniques and the \
+         like): write each title with the title marks {target} uses, not with \"<<\" and \
+         \">>\".\n"
+    )
 }
 
 /// Maps a reply to `context_translation_prompt` back to block indexes, keeping the paragraphs
@@ -1206,6 +1224,7 @@ pub fn cleanup_prompt(
     let sources: Vec<&str> = batch.iter().map(|p| p.source.as_str()).collect();
     let drafts: Vec<&str> = batch.iter().map(|p| p.draft.as_str()).collect();
     let mut user = story_context(&sources, &drafts, context, size);
+    user.push_str(&title_marks_note(&sources, target));
     for (n, paragraph) in batch.iter().enumerate() {
         user.push_str(&format!(
             "[{}]\nOriginal: {}\nDraft: {}\n",
@@ -1542,6 +1561,19 @@ mod tests {
         }];
         let cleanup = cleanup_prompt(&drafts, Some("en"), "fr", &context, BatchSize::CLOUD);
         assert!(cleanup.system.contains("Keep honorifics like -san."));
+    }
+
+    #[test]
+    fn title_marks_are_explained_only_when_the_text_has_them() {
+        let context = CleanupContext::default();
+        let marked = paras(&["He read <<Tom's Introduction to Machinery>>."]);
+        let prompt =
+            context_translation_prompt(&marked, Some("en"), "fr", &context, BatchSize::CLOUD);
+        assert!(prompt.user.contains("title marks French uses"));
+        let none = paras(&["He read a book.", "Shift a >> b, then b << c."]);
+        let prompt =
+            context_translation_prompt(&none, Some("en"), "fr", &context, BatchSize::CLOUD);
+        assert!(!prompt.user.contains("title marks"));
     }
 
     #[test]
