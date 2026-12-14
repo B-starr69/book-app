@@ -221,7 +221,9 @@ impl MyApp {
                         .color(theme::TEXT_SLATE_400)
                         .into(),
                 );
-            } else {
+            } else if result.status.as_deref().is_none_or(str::is_empty) {
+                // A guess for results that say nothing else about themselves; a
+                // status (e.g. "28 volumes") already describes the book better.
                 meta_items.push(
                     text("Web novel")
                         .size(11)

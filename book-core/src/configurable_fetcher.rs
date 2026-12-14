@@ -197,7 +197,8 @@ const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 const MAX_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// GETs `url` once the source's next request slot comes up, retrying when the
-/// site answers 429. Blocks the calling (script) thread while it waits.
+/// site answers 429. Blocks the calling (script) thread while it waits. A page
+/// fetched in the last few minutes is reused (see [`crate::page_cache`]).
 fn fetch_paced(
     client: &reqwest::Client,
     handle: &tokio::runtime::Handle,
@@ -205,6 +206,10 @@ fn fetch_paced(
     rate_limit: Option<&crate::models::RateLimit>,
     url: &str,
 ) -> reqwest::Result<String> {
+    if let Some(body) = crate::page_cache::get(url) {
+        log::debug!("fetchUrl {url} (cached)");
+        return Ok(body);
+    }
     let mut attempt = 0;
     loop {
         std::thread::sleep(crate::rate_limit::reserve(source_id, rate_limit));
@@ -226,7 +231,9 @@ fn fetch_paced(
             crate::rate_limit::back_off(source_id, wait);
             continue;
         }
-        return handle.block_on(response.error_for_status()?.text());
+        let body = handle.block_on(response.error_for_status()?.text())?;
+        crate::page_cache::put(url, &body);
+        return Ok(body);
     }
 }
 

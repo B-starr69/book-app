@@ -1032,6 +1032,64 @@ impl Database {
             .await
     }
 
+    /// Forgets a source's cached book details the reader never used, and marks the
+    /// rest for a fresh fetch when next opened (which keeps their progress).
+    ///
+    /// A book is kept when it is in the library, was ever read (book or chapter),
+    /// has a downloaded file, or has translations, a glossary or assistant notes.
+    /// Returns how many books were removed and the ids of those kept.
+    pub async fn forget_unused_books(
+        &self,
+        source_id: &str,
+    ) -> Result<(u64, Vec<String>), libsql::Error> {
+        let _guard = self.tx_lock.lock().await;
+        let source = source_id.to_string();
+        let removed = self
+            .conn
+            .execute(
+                "DELETE FROM books WHERE source_id = ?1
+                   AND in_library = 0 AND COALESCE(last_read_timestamp, 0) = 0
+                   AND id NOT IN (
+                     SELECT v.book_id FROM volumes v
+                     JOIN chapters c ON c.source_id = v.source_id AND c.volume_id = v.id
+                     WHERE v.source_id = ?1
+                       AND (COALESCE(c.progress, 0) > 0 OR COALESCE(c.last_read, 0) > 0))
+                   AND id NOT IN (SELECT book_id FROM novels WHERE source_id = ?1
+                                  AND (file_path IS NOT NULL OR progress > 0))
+                   AND id NOT IN (SELECT book_id FROM translations WHERE source_id = ?1)
+                   AND id NOT IN (SELECT book_id FROM translation_glossary WHERE source_id = ?1)
+                   AND id NOT IN (SELECT book_id FROM ai_chapter_notes WHERE source_id = ?1)
+                   AND id NOT IN (SELECT book_id FROM ai_book_notes WHERE source_id = ?1)
+                   AND id NOT IN (SELECT book_id FROM ai_ignored_characters WHERE source_id = ?1)",
+                params![source.clone()],
+            )
+            .await?;
+        // Series no remaining volume points to.
+        self.conn
+            .execute(
+                "DELETE FROM series WHERE source_id = ?1 AND id NOT IN (
+                   SELECT series_id FROM volumes WHERE source_id = ?1 AND series_id IS NOT NULL)",
+                params![source.clone()],
+            )
+            .await?;
+        self.conn
+            .execute(
+                "UPDATE books SET last_synced = NULL WHERE source_id = ?1",
+                params![source.clone()],
+            )
+            .await?;
+
+        let mut rows = self
+            .conn
+            .query("SELECT id FROM books WHERE source_id = ?1", params![source])
+            .await?;
+        let mut kept = Vec::new();
+        while let Some(row) = rows.next().await? {
+            kept.push(row.get::<String>(0)?);
+        }
+        Ok((removed, kept))
+    }
+
     // --- Progress Tracking ---
     pub async fn update_chapter_progress(
         &self,
@@ -1988,6 +2046,71 @@ mod tests {
             None
         );
         drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn test_forgetting_unused_books_keeps_what_the_reader_used() {
+        let path = "forget-unused-test.db";
+        let _ = std::fs::remove_file(path);
+        let database = Database::new(DatabaseMode::Local {
+            path: path.to_string(),
+        })
+        .await
+        .unwrap();
+        database
+            .conn
+            .execute_batch(
+                "INSERT OR IGNORE INTO sources (id, url, name, config) VALUES ('web', '', 'Web', '{}');
+                 INSERT INTO books (id, source_id, title, in_library, last_read_timestamp, last_synced) VALUES
+                   ('library', 'web', 'L', 1, 0, 1), ('opened', 'web', 'O', 0, 5, 1),
+                   ('chapter-read', 'web', 'C', 0, 0, 1), ('translated', 'web', 'T', 0, 0, 1),
+                   ('downloaded', 'web', 'D', 0, 0, 1), ('unused', 'web', 'U', 0, 0, 1),
+                   ('unused-series-volume', 'web', 'V', 0, 0, 1);
+                 INSERT INTO webnovels (book_id, source_id, chapters_count, chapters_path) VALUES
+                   ('chapter-read', 'web', 1, ''), ('unused', 'web', 1, '');
+                 INSERT INTO volumes (id, source_id, book_id, title) VALUES
+                   ('chapter-read', 'web', 'chapter-read', ''), ('unused', 'web', 'unused', ''),
+                   ('unused-series-volume', 'web', 'unused-series-volume', '');
+                 INSERT INTO chapters (id, volume_id, source_id, progress, last_read) VALUES
+                   ('c1', 'chapter-read', 'web', 0.4, 9), ('c1', 'unused', 'web', 0, 0);
+                 INSERT INTO novels (book_id, source_id, format, file_path) VALUES
+                   ('downloaded', 'web', 'epub', '/books/d.epub');
+                 INSERT INTO translations (source_id, book_id, chapter_id, language, engine_id, blocks, created_at)
+                   VALUES ('web', 'translated', 'c1', 'fr', 'x', '[]', 0);",
+            )
+            .await
+            .unwrap();
+
+        let (removed, mut kept) = database.forget_unused_books("web").await.unwrap();
+        kept.sort();
+        assert_eq!(removed, 2);
+        assert_eq!(
+            kept,
+            [
+                "chapter-read",
+                "downloaded",
+                "library",
+                "opened",
+                "translated"
+            ]
+        );
+        // Kept books refresh their details when next opened, keeping their progress.
+        assert!(database
+            .get_book("opened", "web")
+            .await
+            .unwrap()
+            .unwrap()
+            .base()
+            .last_synced
+            .is_none());
+        let Some(Book::WebNovel(read)) = database.get_book("chapter-read", "web").await.unwrap()
+        else {
+            panic!("chapter-read was not kept as a web novel");
+        };
+        assert_eq!(read.chapters[0].progress, 0.4);
+
+        drop(database);
         let _ = std::fs::remove_file(path);
     }
 

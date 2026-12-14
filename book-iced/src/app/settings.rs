@@ -60,7 +60,10 @@ fn settings_card<'a>(
 }
 
 /// A tinted note under a form: green when something worked, red when it didn't.
-fn status_note<'a>(message: &'a str, ok: bool) -> Element<'a, Message> {
+fn status_note<'a>(
+    message: impl iced::widget::text::IntoFragment<'a>,
+    ok: bool,
+) -> Element<'a, Message> {
     let (which, color, background) = if ok {
         (
             Icon::Check,
@@ -231,6 +234,45 @@ impl MyApp {
                     }
                 }
             }
+            Message::AskClearSourceCache(source_id) => {
+                self.clear_cache_confirm = Some(source_id);
+                self.cache_status = None;
+                Task::none()
+            }
+            Message::CancelClearSourceCache => {
+                self.clear_cache_confirm = None;
+                Task::none()
+            }
+            Message::ConfirmClearSourceCache => {
+                let (Some(source_id), Some(database)) =
+                    (self.clear_cache_confirm.take(), self.database.clone())
+                else {
+                    return Task::none();
+                };
+                self.clearing_cache = Some(source_id.clone());
+                Task::perform(
+                    async move {
+                        let result = book_core::storage::clear_source_cache(&database, &source_id)
+                            .await
+                            .map_err(|e| format!("{e:#}"));
+                        Message::SourceCacheCleared(source_id, result)
+                    },
+                    |msg| msg,
+                )
+            }
+            Message::SourceCacheCleared(source_id, result) => {
+                self.clearing_cache = None;
+                let status = result.map(|cleared| {
+                    format!(
+                        "Cleared {} and {} saved book page{}. Your library and progress are untouched.",
+                        book_core::tts::format_size(cleared.bytes),
+                        cleared.books,
+                        if cleared.books == 1 { "" } else { "s" },
+                    )
+                });
+                self.cache_status = Some((source_id, status));
+                Task::none()
+            }
             Message::SourcesLoaded(sources) => {
                 self.sources = sources;
                 if self.selected_source_id.is_none() {
@@ -244,6 +286,37 @@ impl MyApp {
                 Task::none()
             }
             _ => Task::none(),
+        }
+    }
+
+    /// A source's "Clear cache" button, its confirmation, or progress while it runs.
+    fn clear_cache_action(&self, source_id: &str) -> Element<'_, Message> {
+        use super::listing::{primary_button, secondary_button};
+        if self.clearing_cache.as_deref() == Some(source_id) {
+            return text("Clearing…")
+                .size(12)
+                .color(theme::TEXT_SLATE_400)
+                .into();
+        }
+        if self.clear_cache_confirm.as_deref() == Some(source_id) {
+            return row![
+                text("Clear cache?").size(12).color(theme::STAR_AMBER),
+                primary_button("Clear", Message::ConfirmClearSourceCache),
+                secondary_button("Keep", Message::CancelClearSourceCache),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into();
+        }
+        let ask = secondary_button(
+            "Clear cache",
+            Message::AskClearSourceCache(source_id.to_string()),
+        );
+        // One clear at a time.
+        if self.clearing_cache.is_some() {
+            ask.on_press_maybe(None).into()
+        } else {
+            ask.into()
         }
     }
 
@@ -358,6 +431,7 @@ impl MyApp {
                     info.width(Length::Fill),
                     text(&s.source.url).size(11).color(theme::TEXT_SLATE_500),
                 ]
+                .push((s.source.id != "local").then(|| self.clear_cache_action(&s.source.id)))
                 .spacing(12)
                 .align_y(Alignment::Center),
             )
@@ -376,10 +450,27 @@ impl MyApp {
         }))
         .spacing(8);
 
+        let cache_note: Option<Element<'_, Message>> =
+            self.cache_status.as_ref().map(|(source_id, status)| {
+                let name = self
+                    .sources
+                    .iter()
+                    .find(|s| &s.source.id == source_id)
+                    .map_or(source_id.as_str(), |s| s.source.name.as_str());
+                match status {
+                    Ok(message) => status_note(format!("{name}: {message}"), true),
+                    Err(message) => {
+                        status_note(format!("{name}: clearing failed: {message}"), false)
+                    }
+                }
+            });
+
         let active_sources_card = settings_card(
             "Installed sources",
-            "Where Discover and Search find web novels.",
-            sources_list,
+            "Where Discover and Search find web novels. Clear cache deletes a source's \
+             saved chapters and covers and details of books you never used; your \
+             library, progress, translations and notes stay.",
+            column![sources_list].push(cache_note).spacing(10),
             is_mobile,
         );
 

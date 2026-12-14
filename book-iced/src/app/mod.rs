@@ -76,6 +76,12 @@ pub enum Message {
     ImportEpub,
     EpubImported(Result<Book, String>),
     SourcesLoaded(Vec<SourceWithConfig>),
+    /// "Clear cache" pressed for a source: ask before clearing.
+    AskClearSourceCache(String),
+    CancelClearSourceCache,
+    ConfirmClearSourceCache,
+    /// `(source_id, result)`
+    SourceCacheCleared(String, Result<book_core::storage::ClearedCache, String>),
     SourceSelected(String),
     DiscoverSearchKeywordChanged(String),
     TriggerDiscoverSearch,
@@ -181,6 +187,12 @@ pub struct MyApp {
     pub github_url: String,
     pub import_status: Option<Result<String, String>>,
     pub is_importing: bool,
+    /// Source whose "Clear cache" awaits confirmation.
+    pub clear_cache_confirm: Option<String>,
+    /// Source whose cache is being cleared.
+    pub clearing_cache: Option<String>,
+    /// Outcome of the last cache clear, by source id.
+    pub cache_status: Option<(String, Result<String, String>)>,
     pub selected_source_id: Option<String>,
     pub discover_keyword: String,
     /// The search or browse results replacing the home page, if any.
@@ -290,6 +302,9 @@ impl MyApp {
             github_url: String::new(),
             import_status: None,
             is_importing: false,
+            clear_cache_confirm: None,
+            clearing_cache: None,
+            cache_status: None,
             selected_source_id: None,
             discover_keyword: String::new(),
             discover_listing: None,
@@ -460,6 +475,10 @@ impl MyApp {
             | Message::ImportSources
             | Message::SourcesImported(..)
             | Message::SourcesLoaded(..)
+            | Message::AskClearSourceCache(..)
+            | Message::CancelClearSourceCache
+            | Message::ConfirmClearSourceCache
+            | Message::SourceCacheCleared(..)
             | Message::PreferencesLoaded(..)) => self.update_settings(m),
             m @ (Message::LoadChapter(..)
             | Message::ChapterLoaded(..)

@@ -395,7 +395,88 @@ pub fn get_cover_path(source_id: &str, book_id: &str, cover_url: &str) -> Option
     Some(platform::get_covers_dir().join(filename))
 }
 
+/// What clearing a source's cache removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClearedCache {
+    /// Saved book pages (details) the reader never used.
+    pub books: u64,
+    /// Bytes of chapter pages, chapter images and covers deleted from disk.
+    pub bytes: u64,
+}
+
+/// Deletes what a source has cached and can download again: saved chapter pages
+/// and their images, details and covers of books never used, and recently
+/// fetched pages. Library books, reading progress, downloaded EPUBs,
+/// translations, glossaries and assistant notes are kept (see
+/// [`Database::forget_unused_books`]); kept books fetch fresh details when next
+/// opened.
+pub async fn clear_source_cache(db: &Database, source_id: &str) -> Result<ClearedCache> {
+    // Imported files have nowhere to be downloaded from again.
+    if source_id == "local" {
+        return Err(anyhow!("Imported books have no cache to clear"));
+    }
+    let (books, kept) = db
+        .forget_unused_books(source_id)
+        .await
+        .context("Failed to forget cached books")?;
+    let mut bytes = 0;
+
+    let chapters_dir = platform::get_webnovels_dir().join(safe_segment(source_id));
+    if chapters_dir.exists() {
+        bytes += crate::downloads::dir_size(&chapters_dir);
+        fs::remove_dir_all(&chapters_dir).context("Failed to delete cached chapters")?;
+    }
+
+    // Covers are named "<source>_<book>.<ext>"; keep those of kept books, which
+    // only download again when the book is opened.
+    let prefix = format!("{}_", safe_segment(source_id));
+    let kept: std::collections::HashSet<String> = kept.iter().map(|id| safe_segment(id)).collect();
+    if let Ok(entries) = fs::read_dir(platform::get_covers_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(book) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let book = book.split('.').next().unwrap_or(book);
+            if kept.contains(book) {
+                continue;
+            }
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(entry.path()).is_ok() {
+                bytes += size;
+            }
+        }
+    }
+
+    crate::page_cache::clear();
+    Ok(ClearedCache { books, bytes })
+}
+
+/// Whether `bytes` start like an image the app can show (JPEG, PNG, GIF, WebP,
+/// BMP or AVIF), rather than an error page a server sent instead.
+fn looks_like_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"\x89PNG")
+        || bytes.starts_with(b"GIF8")
+        || bytes.starts_with(b"BM")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || (bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && &bytes[8..11] == b"avi")
+}
+
+/// Whether the cached file at `path` holds an image (only its first bytes are read).
+fn cached_image_is_valid(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 12];
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let read = file.read(&mut head).unwrap_or(0);
+    looks_like_image(&head[..read])
+}
+
 /// Download the cover image and save it to the covers cache directory if it's not already there.
+/// A cached file that isn't an image (e.g. an error page saved by an older version) is
+/// downloaded again, and only a successful image response is ever saved.
 pub async fn download_cover_if_needed(
     source_id: &str,
     book_id: &str,
@@ -403,7 +484,10 @@ pub async fn download_cover_if_needed(
 ) -> Option<PathBuf> {
     let cover_path = get_cover_path(source_id, book_id, cover_url)?;
     if cover_path.exists() {
-        return Some(cover_path);
+        if cached_image_is_valid(&cover_path) {
+            return Some(cover_path);
+        }
+        let _ = std::fs::remove_file(&cover_path);
     }
 
     // Download using reqwest
@@ -412,13 +496,29 @@ pub async fn download_cover_if_needed(
         .build()
         .ok()?;
 
-    let response = client.get(cover_url).send().await.ok()?;
+    let response = client
+        .get(cover_url)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
     let bytes = response.bytes().await.ok()?;
+    if !looks_like_image(&bytes) {
+        return None;
+    }
 
     if let Some(parent) = cover_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(&cover_path, bytes).ok()?;
+    // Written aside and renamed into place, so a screen drawn mid-download (or a
+    // second download of the same cover) never sees a half-written image.
+    let partial = cover_path.with_extension(format!("{}.part", Uuid::new_v4().simple()));
+    std::fs::write(&partial, bytes).ok()?;
+    if std::fs::rename(&partial, &cover_path).is_err() {
+        let _ = std::fs::remove_file(&partial);
+        return None;
+    }
     Some(cover_path)
 }
 

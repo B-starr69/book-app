@@ -735,7 +735,33 @@ impl MyApp {
         }
         self.update_library_copy(book.clone());
         self.viewed_book = Some(book.clone());
-        Task::batch([clear_badge, self.load_missing_chapters(&book)])
+        Task::batch([
+            clear_badge,
+            Self::cover_task(&book),
+            self.load_missing_chapters(&book),
+        ])
+    }
+
+    /// Fetches the book's cover if it isn't on disk yet, then redraws so it
+    /// shows up as soon as it arrives (instead of at the next mouse move).
+    fn cover_task(book: &Book) -> Task<Message> {
+        let base = book.base();
+        if base.cover_url.is_empty() {
+            return Task::none();
+        }
+        let (source_id, book_id, cover_url) = (
+            base.source_id.clone(),
+            base.id.clone(),
+            base.cover_url.clone(),
+        );
+        Task::perform(
+            async move {
+                book_core::storage::download_cover_if_needed(&source_id, &book_id, &cover_url)
+                    .await
+                    .ok_or_else(|| "Failed to download cover".to_string())
+            },
+            Message::ImageDownloaded,
+        )
     }
 
     /// "Check for updates", or the check's progress while it runs.

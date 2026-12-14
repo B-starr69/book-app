@@ -7,3 +7,9 @@ members = [
 # Grow the glyph atlas before evicting glyphs; see vendor/cryoglyph/src/text_atlas.rs.
 [patch.crates-io]
 cryoglyph = { path = "vendor/cryoglyph" }
+
+# Dependencies (image decoding, QuickJS, the renderer...) are built optimized even in
+# debug builds: unoptimized, decoding one cover took ~100 ms instead of ~2-9 ms, so
+# a Discover page of covers took seconds to appear. The app's own crates stay debug.
+[profile.dev.package."*"]
+opt-level = 3
