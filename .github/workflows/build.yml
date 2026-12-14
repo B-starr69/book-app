@@ -1,0 +1,83 @@
+# Builds the desktop app for Windows and macOS with the on-device assistant
+# (llama.cpp) and offline voices (sherpa-onnx), then runs the tests there.
+#
+# Each run uploads a zip per platform (Actions run page → Artifacts) holding
+# the executable and the shared libraries it loads from its own folder.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same feature set on both: Metal is on automatically on macOS; Vulkan on
+  # Windows would need the Vulkan SDK, so Windows builds run on the CPU.
+  FEATURES: book-iced/local-ai,book-iced/local-tts
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            artifact: novel-reader-windows-x64
+            exe: book-iced.exe
+            libs: "*.dll"
+          - name: macOS Apple Silicon
+            os: macos-latest
+            artifact: novel-reader-macos-arm64
+            exe: book-iced
+            libs: "*.dylib"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Keeps compiled dependencies (llama.cpp takes a while) between runs.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.artifact }}
+
+      - name: Build
+        run: cargo build --release --locked -p book-iced --no-default-features --features ${{ env.FEATURES }}
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="dist/${{ matrix.artifact }}"
+          mkdir -p "$out"
+          cp "target/release/${{ matrix.exe }}" "$out/"
+          # sherpa-onnx's libraries, which the build copies next to the executable.
+          shopt -s nullglob
+          libs=(target/release/${{ matrix.libs }})
+          if [ ${#libs[@]} -eq 0 ]; then
+            echo "::error::No ${{ matrix.libs }} next to the executable; offline voices would not load"
+            exit 1
+          fi
+          cp "${libs[@]}" "$out/"
+          cp README.md LICENSE "$out/"
+          ls -la "$out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+      # After packaging, so a failing test still leaves a build to try.
+      # Tests that need live websites are #[ignore]d and don't run here.
+      - name: Test
+        run: cargo test --release --locked --workspace --no-default-features --features ${{ env.FEATURES }}

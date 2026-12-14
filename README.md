@@ -74,3 +74,11 @@ On Linux, install `packaging/io.github.bookapp.NovelReader.desktop` to
 desktops show the app icon (they take it from the launcher, not the window).
 
 Tests that hit live sites are ignored by default: `cargo test --workspace -- --ignored`.
+
+### Prebuilt Windows and macOS builds
+
+Every push to `main` builds Windows (x64) and macOS (Apple Silicon) with the on-device
+assistant and offline voices (`.github/workflows/build.yml`). Download the zip from the run's
+**Artifacts** on the Actions tab and keep the executable next to its `.dll` / `.dylib` files.
+The builds aren't signed: on Windows choose "More info → Run anyway"; on macOS run
+`xattr -dr com.apple.quarantine <folder>` once, or right-click the app and choose Open.
