@@ -454,7 +454,13 @@ impl MyApp {
                 )),
             space_fill_x(),
         ]
-        .push(self.update_check_button())
+        // Only web novels get new chapters; an empty or EPUB-only library has nothing to check.
+        .push(
+            self.books
+                .iter()
+                .any(|b| b.base().in_library && matches!(b, Book::WebNovel(_)))
+                .then(|| self.update_check_button()),
+        )
         .push(
             button(icon(Icon::Refresh, 15.0, theme::TEXT_SLATE_300))
                 .on_press(Message::LoadLibrary)

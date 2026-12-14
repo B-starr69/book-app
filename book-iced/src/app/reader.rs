@@ -389,7 +389,7 @@ impl MyApp {
                                 self.load_error = None;
 
                                 // Mark chapter as read in DB and locally
-                                let db = self.database.as_ref().unwrap().clone();
+                                let db = self.database.clone();
                                 let b_id = book_id.clone();
                                 let s_id = source_id.clone();
                                 let initial_progress = chapter.progress;
@@ -400,6 +400,7 @@ impl MyApp {
                                 let task_c_id = chapter_id.clone();
                                 let db_task = Task::perform(
                                     async move {
+                                        let Some(db) = db else { return };
                                         let _ = db
                                             .update_chapter_progress(
                                                 &task_b_id,

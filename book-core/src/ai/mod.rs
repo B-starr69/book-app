@@ -6,6 +6,9 @@
 pub mod cloud;
 #[cfg(feature = "local-ai")]
 pub mod local;
+#[cfg(not(feature = "local-ai"))]
+#[path = "local_stub.rs"]
+pub mod local;
 pub mod prompts;
 pub mod template;
 

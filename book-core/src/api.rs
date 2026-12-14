@@ -729,16 +729,22 @@ mod tests {
     use crate::database::DatabaseMode;
     use crate::defaults::novelfire_source;
 
+    /// Hits novelfire.net: `cargo test -p book-core live_novelfire_home -- --ignored`
     #[tokio::test]
-    async fn test_add() {
+    #[ignore = "network"]
+    async fn live_novelfire_home() {
+        let path = std::env::temp_dir().join("book-core-live-home-test.db");
+        let _ = std::fs::remove_file(&path);
         let database = Database::new(DatabaseMode::Local {
-            path: "test.db".to_string(),
+            path: path.to_string_lossy().into_owned(),
         })
         .await
         .unwrap();
         let _sources = database.get_sources().await.unwrap();
         let novelfire = novelfire_source();
         let _result = get_discover_page(&novelfire).await.unwrap();
+        drop(database);
+        let _ = std::fs::remove_file(path);
     }
 
     /// Hits novelfire.net: `cargo test -p book-core live_novelfire -- --ignored`

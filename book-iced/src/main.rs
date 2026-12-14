@@ -14,6 +14,15 @@ fn get_theme(_app: &MyApp) -> iced::Theme {
     THEME.clone()
 }
 
+/// The app's id on Linux desktops (the `.desktop` file's basename).
+#[cfg(target_os = "linux")]
+const APP_ID: &str = "io.github.bookapp.NovelReader";
+
+/// The title bar and taskbar icon (book-iced/assets/icon.svg rendered at 256 px).
+fn window_icon() -> Option<iced::window::Icon> {
+    iced::window::icon::from_file_data(include_bytes!("../assets/icon.png"), None).ok()
+}
+
 pub fn main() -> iced::Result {
     // rustls refuses to pick a crypto backend on its own when several are compiled in.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -25,6 +34,14 @@ pub fn main() -> iced::Result {
         // Closing is handled in `update` so reading progress is saved first.
         .window(iced::window::Settings {
             min_size: Some(iced::Size::new(360.0, 480.0)),
+            icon: window_icon(),
+            #[cfg(target_os = "linux")]
+            platform_specific: iced::window::settings::PlatformSpecific {
+                // Matches packaging/io.github.bookapp.NovelReader.desktop, so desktops pair the
+                // window with its launcher and icon.
+                application_id: APP_ID.to_string(),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .exit_on_close_request(false)

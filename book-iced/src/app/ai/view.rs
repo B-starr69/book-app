@@ -769,6 +769,18 @@ impl MyApp {
     }
 
     fn render_local_settings(&self) -> Element<'_, Message> {
+        if !ai::local::AVAILABLE {
+            return column![
+                muted("This build has no on-device assistant.".into()),
+                muted(
+                    "Choose Cloud above, or build the app with the `local-ai` feature \
+                     to run a model on this computer."
+                        .into()
+                ),
+            ]
+            .spacing(6)
+            .into();
+        }
         let model = self.ai.model();
         let picker = pick_list(ai::MODELS, Some(model.clone()), |m| {
             Message::Ai(AiMessage::SelectModel(m))
@@ -797,13 +809,21 @@ impl MyApp {
 
         let gpu_supported = ai::local::gpu_supported();
         let gpu_toggle = toggler(self.ai.use_gpu && gpu_supported)
-            .label("Use GPU (Vulkan)")
+            .label(if cfg!(target_os = "macos") {
+                "Use GPU (Metal)"
+            } else {
+                "Use GPU (Vulkan)"
+            })
             .text_size(13)
             .on_toggle_maybe(gpu_supported.then_some(|on| Message::Ai(AiMessage::SetGpu(on))));
         let gpu_note = if gpu_supported {
             "Picks the fastest mode for your GPU and falls back to CPU if it can't be used."
         } else {
-            "This build is CPU-only. Build with `--features vulkan` to enable GPU."
+            if cfg!(target_os = "macos") {
+                "This build is CPU-only."
+            } else {
+                "This build is CPU-only. Build with `--features vulkan` to enable GPU."
+            }
         };
 
         column![

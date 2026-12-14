@@ -55,3 +55,22 @@ cargo test --workspace
 
 App data (database, downloaded chapters, covers) lives in `~/.local/share/book-app` on Linux
 (the platform data directory elsewhere).
+
+### Per platform
+
+| Platform | Command | Notes |
+| -------- | ------- | ----- |
+| Linux    | `cargo run -p book-iced --release` | Vulkan GPU by default; links with `lld` (see `.cargo/config.toml`) |
+| macOS    | `cargo run -p book-iced --release --no-default-features --features local-ai,local-tts` | llama.cpp uses Metal automatically |
+| Windows  | `cargo run -p book-iced --release --no-default-features --features local-ai,local-tts` | add `vulkan` with the Vulkan SDK installed |
+| Any, no C++ toolchain | `cargo run -p book-iced --release --no-default-features` | cloud assistant and Edge TTS only |
+
+Features: `local-ai` (on-device assistant), `vulkan` (GPU, implies `local-ai`), `local-tts`
+(offline voices), `local-mt` (NLLB drafts). Without `local-ai` the assistant defaults to Cloud.
+
+On Linux, install `packaging/io.github.bookapp.NovelReader.desktop` to
+`~/.local/share/applications/` and `book-iced/assets/icon.png` as
+`~/.local/share/icons/hicolor/256x256/apps/io.github.bookapp.NovelReader.png` so Wayland
+desktops show the app icon (they take it from the launcher, not the window).
+
+Tests that hit live sites are ignored by default: `cargo test --workspace -- --ignored`.

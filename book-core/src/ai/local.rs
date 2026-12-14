@@ -37,6 +37,9 @@ fn backend() -> Result<&'static LlamaBackend> {
         .map_err(|e| anyhow!("Failed to initialise llama.cpp: {e}"))
 }
 
+/// Whether this build can run a model on this computer.
+pub const AVAILABLE: bool = true;
+
 /// True when this build can offload layers to a GPU (the `vulkan` feature).
 pub fn gpu_supported() -> bool {
     backend().is_ok_and(|b| b.supports_gpu_offload())

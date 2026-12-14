@@ -1,6 +1,7 @@
 use anyhow::Result;
 use book_core::ai::cloud::CloudConfig;
 use rodio::{OutputStream, Sink, Source, buffer::SamplesBuffer};
+#[cfg(feature = "local-tts")]
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread;

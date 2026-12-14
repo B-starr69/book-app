@@ -1,10 +1,14 @@
-# Cargo configuration for mobile build targets
+# Cargo configuration: linker choices per target
 
-[build]
-# Optimize for mobile targets
-rustflags = [
-    "-C", "link-arg=-fuse-ld=lld",
-]
+# lld links much faster than the default linker on Linux. Only there: Apple's
+# toolchain has no ld64.lld by default and MSVC's link.exe ignores the flag, so
+# applying it to every target broke macOS builds. Remove these lines if lld isn't
+# installed (`dnf install lld` / `apt install lld`).
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
 
 # Target-specific configurations
 [target.aarch64-linux-android]

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Novel Reader
+GenericName=Book Reader
+Comment=Read, listen to and translate web novels and EPUBs
+Exec=book-iced
+Icon=io.github.bookapp.NovelReader
+Terminal=false
+Categories=Office;Viewer;Literature;
+MimeType=application/epub+zip;
+StartupWMClass=io.github.bookapp.NovelReader

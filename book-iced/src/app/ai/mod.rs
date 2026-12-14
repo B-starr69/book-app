@@ -244,7 +244,12 @@ pub struct LinkedSpan {
 impl Default for AiState {
     fn default() -> Self {
         Self {
-            backend: AiBackend::Local,
+            // Builds without an on-device model start on Cloud.
+            backend: if ai::local::AVAILABLE {
+                AiBackend::Local
+            } else {
+                AiBackend::Cloud
+            },
             cloud: CloudState::default(),
             model_id: ai::DEFAULT_MODEL_ID.to_string(),
             use_gpu: true,

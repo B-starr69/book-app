@@ -27,7 +27,10 @@ default = ["vulkan", "local-tts"]
 # Offline voices (Piper, Kokoro) through sherpa-onnx.
 local-tts = ["book-core/local-tts"]
 # GPU offload for the reading assistant (needs vulkan-loader-devel, vulkan-headers, glslc).
-vulkan = ["book-core/vulkan"]
+vulkan = ["local-ai", "book-core/vulkan"]
+# The on-device reading assistant (llama.cpp), CPU-only unless `vulkan` is on too.
+# Without it, only cloud assistants are offered.
+local-ai = ["book-core/local-ai"]
 # Offline NLLB drafts that the on-device assistant polishes (builds CTranslate2 with cmake).
 # Without it, the on-device assistant translates directly, like a cloud one.
 local-mt = ["book-core/local-mt"]
