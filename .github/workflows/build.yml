@@ -61,6 +61,36 @@ jobs:
         with:
           key: ${{ matrix.artifact }}
 
+      # llama.cpp builds with Ninja on Windows: with the Visual Studio generator,
+      # the Vulkan shader generator (a nested CMake project) ran its install step
+      # before its configure step finished. Ninja needs the MSVC developer
+      # environment (cl, link, rc, mt on PATH), which VsDevCmd.bat sets up.
+      - name: Set up MSVC environment and Ninja
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "No Visual Studio with the C++ tools found" }
+          Write-Host "Using $vs"
+          $vars = cmd /c "`"$vs\Common7\Tools\VsDevCmd.bat`" -arch=amd64 -host_arch=amd64 -no_logo && set"
+          if ($LASTEXITCODE -ne 0) { throw "VsDevCmd.bat failed ($LASTEXITCODE)" }
+          # Only what VsDevCmd added or changed, not the runner's own variables.
+          foreach ($line in $vars) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              $name, $value = $matches[1], $matches[2]
+              if ([Environment]::GetEnvironmentVariable($name) -ne $value) {
+                Add-Content $env:GITHUB_ENV "$name=$value"
+              }
+            }
+          }
+          # VS ships Ninja with its CMake tools; install it if this image lacks it.
+          $path = ($vars | Where-Object { $_ -match '^Path=' }) -replace '^Path=', ''
+          $env:Path = $path
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja --no-progress -y }
+          ninja --version
+          Add-Content $env:GITHUB_ENV "CMAKE_GENERATOR=Ninja"
+
       # llama.cpp's Vulkan backend needs the SDK's headers, loader library and
       # glslc shader compiler at build time.
       - name: Install Vulkan SDK
