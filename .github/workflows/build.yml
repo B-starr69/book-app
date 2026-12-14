@@ -1,5 +1,6 @@
 # Builds the desktop app for Windows and macOS with the on-device assistant
-# (llama.cpp) and offline voices (sherpa-onnx), then runs the tests there.
+# (llama.cpp, on the GPU through Vulkan on Windows and Metal on macOS) and
+# offline voices (sherpa-onnx), then runs the tests there.
 #
 # Each run uploads a zip per platform (Actions run page → Artifacts) holding
 # the executable and the shared libraries it loads from its own folder.
@@ -17,9 +18,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Same feature set on both: Metal is on automatically on macOS; Vulkan on
-  # Windows would need the Vulkan SDK, so Windows builds run on the CPU.
-  FEATURES: book-iced/local-ai,book-iced/local-tts
+  # Pinned so builds are reproducible; see https://vulkan.lunarg.com/sdk/home.
+  VULKAN_VERSION: 1.4.363.1
 
 jobs:
   build:
@@ -32,16 +32,27 @@ jobs:
           - name: Windows x64
             os: windows-latest
             artifact: novel-reader-windows-x64
+            # GPU through Vulkan; the app falls back to the CPU if the GPU can't be used.
+            features: book-iced/local-ai,book-iced/local-tts,book-iced/vulkan
             exe: book-iced.exe
             libs: "*.dll"
           - name: macOS Apple Silicon
             os: macos-latest
             artifact: novel-reader-macos-arm64
+            # llama.cpp uses Metal on macOS without a feature.
+            features: book-iced/local-ai,book-iced/local-tts
             exe: book-iced
             libs: "*.dylib"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      # The source scripts live in their own repo; locally `sources` is a
+      # symlink to a checkout of it. Tests run novelfire's script.
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/sources
+          path: sources
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -50,8 +61,23 @@ jobs:
         with:
           key: ${{ matrix.artifact }}
 
+      # llama.cpp's Vulkan backend needs the SDK's headers, loader library and
+      # glslc shader compiler at build time.
+      - name: Install Vulkan SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\vulkan-sdk.exe"
+          curl.exe -fsSL -o $installer "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          & $installer --accept-licenses --default-answer --confirm-command install
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK install failed ($LASTEXITCODE)" }
+          $sdk = "C:\VulkanSDK\$env:VULKAN_VERSION"
+          if (-not (Test-Path "$sdk\Bin\glslc.exe")) { throw "glslc not found in $sdk" }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdk"
+          Add-Content $env:GITHUB_PATH "$sdk\Bin"
+
       - name: Build
-        run: cargo build --release --locked -p book-iced --no-default-features --features ${{ env.FEATURES }}
+        run: cargo build --release --locked -p book-iced --no-default-features --features ${{ matrix.features }}
 
       - name: Package
         shell: bash
@@ -71,7 +97,7 @@ jobs:
           cp README.md LICENSE "$out/"
           ls -la "$out"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
@@ -80,4 +106,4 @@ jobs:
       # After packaging, so a failing test still leaves a build to try.
       # Tests that need live websites are #[ignore]d and don't run here.
       - name: Test
-        run: cargo test --release --locked --workspace --no-default-features --features ${{ env.FEATURES }}
+        run: cargo test --release --locked --workspace --no-default-features --features ${{ matrix.features }}

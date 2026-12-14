@@ -78,7 +78,9 @@ Tests that hit live sites are ignored by default: `cargo test --workspace -- --i
 ### Prebuilt Windows and macOS builds
 
 Every push to `main` builds Windows (x64) and macOS (Apple Silicon) with the on-device
-assistant and offline voices (`.github/workflows/build.yml`). Download the zip from the run's
+assistant and offline voices (`.github/workflows/build.yml`); the assistant uses the GPU
+through Vulkan on Windows (needs a GPU driver with Vulkan, which current NVIDIA, AMD and
+Intel drivers include) and Metal on macOS. Download the zip from the run's
 **Artifacts** on the Actions tab and keep the executable next to its `.dll` / `.dylib` files.
 The builds aren't signed: on Windows choose "More info → Run anyway"; on macOS run
 `xattr -dr com.apple.quarantine <folder>` once, or right-click the app and choose Open.
