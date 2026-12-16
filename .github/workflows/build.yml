@@ -113,7 +113,8 @@ jobs:
       # its fingerprint makes the script run again; it only downloads one archive.
       - name: Rerun the sherpa-onnx build script
         shell: bash
-        run: rm -rf target/release/build/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-*
+        # Both layouts: build/<crate>/<hash>/ (current cargo) and build/<crate>-<hash>/.
+        run: rm -rfv target/release/build/sherpa-onnx-sys target/release/build/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-*
 
       - name: Build
         run: cargo build --release --locked -p book-iced --no-default-features --features ${{ matrix.features }}
