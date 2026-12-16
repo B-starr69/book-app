@@ -106,6 +106,15 @@ jobs:
           Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdk"
           Add-Content $env:GITHUB_PATH "$sdk\Bin"
 
+      # rust-cache restores the compiled build scripts but not the folders they
+      # download into (target/sherpa-onnx-prebuilt) or the .dll/.dylib files they
+      # copy beside the executable. Cargo then skips sherpa's build script and
+      # the link fails with "library 'sherpa-onnx-c-api' not found". Forgetting
+      # its fingerprint makes the script run again; it only downloads one archive.
+      - name: Rerun the sherpa-onnx build script
+        shell: bash
+        run: rm -rf target/release/build/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-*
+
       - name: Build
         run: cargo build --release --locked -p book-iced --no-default-features --features ${{ matrix.features }}
 
