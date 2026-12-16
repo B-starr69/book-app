@@ -106,15 +106,16 @@ jobs:
           Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdk"
           Add-Content $env:GITHUB_PATH "$sdk\Bin"
 
-      # rust-cache restores the compiled build scripts but not the folders they
-      # download into (target/sherpa-onnx-prebuilt) or the .dll/.dylib files they
-      # copy beside the executable. Cargo then skips sherpa's build script and
-      # the link fails with "library 'sherpa-onnx-c-api' not found". Forgetting
-      # its fingerprint makes the script run again; it only downloads one archive.
+      # rust-cache restores sherpa-onnx's build-script results and an emptied
+      # copy of the folder it downloads into (target/sherpa-onnx-prebuilt), but
+      # not the .dll/.dylib files. Cargo then skips the script, or the script
+      # finds the folder and skips the download, and linking fails with
+      # "library 'sherpa-onnx-c-api' not found". Clearing both makes it download
+      # the one archive again and copy the libraries beside the executable.
       - name: Rerun the sherpa-onnx build script
         shell: bash
         # Both layouts: build/<crate>/<hash>/ (current cargo) and build/<crate>-<hash>/.
-        run: rm -rfv target/release/build/sherpa-onnx-sys target/release/build/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-*
+        run: rm -rf target/sherpa-onnx-prebuilt target/release/build/sherpa-onnx-sys target/release/build/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-*
 
       - name: Build
         run: cargo build --release --locked -p book-iced --no-default-features --features ${{ matrix.features }}
