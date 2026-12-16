@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- No Java: Android's NativeActivity loads libbook_android.so (crate book-android). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.bookapp.novelreader">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:label="Novel Reader"
+        android:icon="@mipmap/ic_launcher"
+        android:hasCode="false"
+        android:extractNativeLibs="true">
+        <!-- configChanges: rotating or resizing resizes the window instead of
+             recreating the activity, which would end the app (see the iced_winit patch). -->
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data android:name="android.app.lib_name" android:value="book_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

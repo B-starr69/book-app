@@ -1,0 +1,19 @@
+[package]
+name = "book-android"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Android entry point for Novel Reader (NativeActivity; see packaging/android)."
+
+[lib]
+# Loaded by Android's NativeActivity as libbook_android.so.
+crate-type = ["cdylib"]
+
+# Everything is Android-only, so desktop workspace builds compile an empty library.
+[target.'cfg(target_os = "android")'.dependencies]
+book-iced = { path = "../book-iced", default-features = false }
+book-core = { path = "../book-core", default-features = false }
+iced_winit = "0.14"
+# The font system iced draws text with; system fonts are loaded into it at startup.
+iced_graphics = "0.14"
+log = "0.4"

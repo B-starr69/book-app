@@ -3,11 +3,23 @@
 
 use std::path::PathBuf;
 
+static APP_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Overrides [`get_app_data_dir`]. Mobile entry points call it at startup with the
+/// folder the OS gives the app (on Android, the activity's internal data path).
+pub fn set_app_data_dir(dir: PathBuf) {
+    let _ = APP_DATA_DIR.set(dir);
+}
+
 /// Get the application data directory appropriate for the current platform
 pub fn get_app_data_dir() -> PathBuf {
+    if let Some(dir) = APP_DATA_DIR.get() {
+        return dir.clone();
+    }
+
     #[cfg(target_os = "android")]
     {
-        // On Android, use the app's cache directory
+        // Normally set through `set_app_data_dir` by the Android entry point.
         if let Ok(path) = std::env::var("EXTERNAL_CACHE_DIR") {
             return PathBuf::from(path);
         }
@@ -38,23 +50,8 @@ pub fn get_app_data_dir() -> PathBuf {
 /// Get the database path appropriate for the current platform
 pub fn get_db_path() -> PathBuf {
     let app_dir = get_app_data_dir();
-
-    #[cfg(target_os = "android")]
-    {
-        app_dir.join("books.db")
-    }
-
-    #[cfg(target_os = "ios")]
-    {
-        app_dir.join("books.db")
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        // Create directory if it doesn't exist on desktop
-        let _ = std::fs::create_dir_all(&app_dir);
-        app_dir.join("books.db")
-    }
+    let _ = std::fs::create_dir_all(&app_dir);
+    app_dir.join("books.db")
 }
 
 /// Get the directory where imported book files (epub, mobi, pdf) are stored.
@@ -62,10 +59,7 @@ pub fn get_books_dir() -> PathBuf {
     let app_dir = get_app_data_dir();
     let books_dir = app_dir.join("books");
 
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = std::fs::create_dir_all(&books_dir);
-    }
+    let _ = std::fs::create_dir_all(&books_dir);
 
     books_dir
 }
@@ -75,10 +69,7 @@ pub fn get_webnovels_dir() -> PathBuf {
     let app_dir = get_app_data_dir();
     let webnovels_dir = app_dir.join("webnovels");
 
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = std::fs::create_dir_all(&webnovels_dir);
-    }
+    let _ = std::fs::create_dir_all(&webnovels_dir);
 
     webnovels_dir
 }
@@ -88,10 +79,7 @@ pub fn get_covers_dir() -> PathBuf {
     let app_dir = get_app_data_dir();
     let covers_dir = app_dir.join("covers");
 
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = std::fs::create_dir_all(&covers_dir);
-    }
+    let _ = std::fs::create_dir_all(&covers_dir);
 
     covers_dir
 }
@@ -100,10 +88,7 @@ pub fn get_covers_dir() -> PathBuf {
 pub fn get_sources_dir() -> PathBuf {
     let sources_dir = get_app_data_dir().join("sources");
 
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = std::fs::create_dir_all(&sources_dir);
-    }
+    let _ = std::fs::create_dir_all(&sources_dir);
 
     sources_dir
 }
@@ -112,8 +97,11 @@ pub fn get_sources_dir() -> PathBuf {
 pub fn init_logging() {
     #[cfg(target_os = "android")]
     {
+        // Shows in `adb logcat -s NovelReader`.
         android_logger::init_once(
-            android_logger::Config::default().with_min_level(log::Level::Debug),
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("NovelReader"),
         );
     }
 

@@ -30,6 +30,10 @@ pub use reader_style::warm_up_fonts;
 pub use settings::{SavedPreferences, SettingsSection};
 pub use tts::{TtsPrefetch, TtsRequest};
 
+/// Whether "Import EPUB" works here. rfd has no Android file picker; Android
+/// will need its own document picker (Storage Access Framework).
+pub const EPUB_IMPORT: bool = cfg!(not(target_os = "android"));
+
 /// What startup loads before the first frame: the database, installed sources and library.
 pub type InitialData = (Arc<Database>, Vec<SourceWithConfig>, Vec<Book>);
 

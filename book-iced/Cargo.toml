@@ -20,6 +20,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 regex = "1.10"
 # Same version iced uses: finds which serif and monospace fonts are installed.
 fontdb = "0.23"
+
+# Native file dialogs. None on Android, where "Import EPUB" is turned off for now.
+[target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.15"
 
 [features]

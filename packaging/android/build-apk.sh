@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Builds an Android APK of Novel Reader: crate book-android, run by
+# NativeActivity. Needs the Android SDK (platform 35, build-tools 35), NDK 27+,
+# libclang (for bindgen), a JDK (keytool) and the Rust targets
+# (`rustup target add aarch64-linux-android x86_64-linux-android`).
+#
+#   ANDROID_HOME=~/Android/Sdk ANDROID_NDK_HOME=~/Android/Sdk/ndk/27.2.12479018 \
+#       packaging/android/build-apk.sh [extra cargo args, e.g. --locked]
+#
+# Output: target/android/NovelReader.apk, signed with a debug key
+# (~/.android/debug.keystore, created if missing). Install: adb install -r <apk>
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+: "${ANDROID_HOME:?set ANDROID_HOME to the Android SDK}"
+: "${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME to the NDK}"
+api=${ANDROID_PLATFORM:-35}
+min_api=26
+build_tools=${ANDROID_BUILD_TOOLS:-$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)}
+bt="$ANDROID_HOME/build-tools/$build_tools"
+android_jar="$ANDROID_HOME/platforms/android-$api/android.jar"
+toolchain="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+[ -d "$toolchain" ] || toolchain="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64"
+
+# Android ABIs to build: arm64-v8a (phones) by default; add x86_64 for the
+# emulator and Chromebooks, e.g. ANDROID_ABIS="arm64-v8a x86_64".
+abis=${ANDROID_ABIS:-arm64-v8a}
+
+out="$root/target/android"
+stage="$out/stage"
+rm -rf "$stage" && mkdir -p "$stage/res/mipmap-xxxhdpi"
+cd "$root"
+
+for abi in $abis; do
+    case $abi in
+        arm64-v8a) triple=aarch64-linux-android ;;
+        x86_64) triple=x86_64-linux-android ;;
+        *) echo "unsupported ABI: $abi" >&2; exit 1 ;;
+    esac
+    var=$(echo "$triple" | tr '[:lower:]-' '[:upper:]_')
+    clang="$toolchain/bin/${triple}${min_api}-clang"
+
+    # The NDK's clang links, and builds the C parts (SQLite, QuickJS, ring, oboe).
+    export "CARGO_TARGET_${var}_LINKER=$clang"
+    export "CC_${triple//-/_}=$clang"
+    export "CXX_${triple//-/_}=${clang}++"
+    export "AR_${triple//-/_}=$toolchain/bin/llvm-ar"
+    # rquickjs generates its bindings with bindgen (libclang) against the NDK's headers.
+    export "BINDGEN_EXTRA_CLANG_ARGS_${triple//-/_}=--sysroot=$toolchain/sysroot"
+    # 16 KB pages: required for new apps on Android 15+ devices.
+    export "CARGO_TARGET_${var}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
+
+    cargo build --release --target "$triple" -p book-android "$@"
+
+    lib="$stage/lib/$abi"
+    mkdir -p "$lib"
+    cp "target/$triple/release/libbook_android.so" "$lib/"
+    "$toolchain/bin/llvm-strip" --strip-debug "$lib/libbook_android.so"
+    # C++ dependencies may link the NDK's shared C++ runtime; ship it if so.
+    if "$toolchain/bin/llvm-readelf" -d "$lib/libbook_android.so" | grep -q 'libc++_shared.so'; then
+        cp "$toolchain/sysroot/usr/lib/$triple/libc++_shared.so" "$lib/"
+    fi
+done
+
+cp "$root/book-iced/assets/icon.png" "$stage/res/mipmap-xxxhdpi/ic_launcher.png"
+"$bt/aapt2" compile --dir "$stage/res" -o "$stage/res.zip"
+"$bt/aapt2" link -o "$stage/unsigned.apk" -I "$android_jar" \
+    --manifest "$here/AndroidManifest.xml" "$stage/res.zip" \
+    --min-sdk-version "$min_api" --target-sdk-version "$api" \
+    --version-code "${VERSION_CODE:-1}" --version-name "${VERSION_NAME:-0.1.0}"
+(cd "$stage" && zip -qr unsigned.apk lib)
+"$bt/zipalign" -f -P 16 4 "$stage/unsigned.apk" "$stage/aligned.apk"
+
+keystore=${ANDROID_KEYSTORE:-$HOME/.android/debug.keystore}
+if [ ! -f "$keystore" ]; then
+    mkdir -p "$(dirname "$keystore")"
+    keytool -genkeypair -keystore "$keystore" -storepass android -keypass android \
+        -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+        -dname "CN=Android Debug,O=Android,C=US" >/dev/null
+fi
+"$bt/apksigner" sign --ks "$keystore" --ks-pass pass:android --key-pass pass:android \
+    --out "$out/NovelReader.apk" "$stage/aligned.apk"
+echo "Built $out/NovelReader.apk"

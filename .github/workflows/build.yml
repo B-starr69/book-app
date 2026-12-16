@@ -1,6 +1,7 @@
 # Builds the desktop app for Windows and macOS with the on-device assistant
 # (llama.cpp, on the GPU through Vulkan on Windows and Metal on macOS) and
-# offline voices (sherpa-onnx), then runs the tests there.
+# offline voices (sherpa-onnx), then runs the tests there. Also builds an
+# Android APK (proof of concept).
 #
 # Each run uploads a zip per platform (Actions run page → Artifacts) holding
 # the executable and the shared libraries it loads from its own folder.
@@ -148,3 +149,64 @@ jobs:
       # Tests that need live websites are #[ignore]d and don't run here.
       - name: Test
         run: cargo test --release --locked --workspace --no-default-features --features ${{ matrix.features }}
+
+  # Proof of concept: the same iced interface as an Android app (crate
+  # book-android; see packaging/android). Cloud assistant only, no offline voices.
+  android:
+    name: Android (arm64 + x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: novel-reader-android
+
+      # The runner has the SDK and NDK; make sure the platform the script targets is there.
+      - name: Install Android platform 35
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+
+      # Signed with a debug key made on the runner, so installing a newer build
+      # over an older one means uninstalling the older one first.
+      - name: Build APK
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          ANDROID_ABIS="arm64-v8a x86_64" ANDROID_BUILD_TOOLS=35.0.0 \
+            packaging/android/build-apk.sh --locked
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: novel-reader-android
+          path: target/android/NovelReader.apk
+          if-no-files-found: error
+
+      # Start it on an emulator: install, launch, still alive after 30 s,
+      # with a screenshot and the log as an artifact.
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Smoke test on an emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          disable-animations: true
+          script: packaging/android/smoke-test.sh
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: android-smoke-test
+          path: target/android/smoke
+          if-no-files-found: ignore

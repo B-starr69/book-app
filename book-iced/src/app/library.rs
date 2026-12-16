@@ -397,16 +397,24 @@ impl MyApp {
 
                 Task::perform(
                     async move {
-                        let selected = rfd::AsyncFileDialog::new()
-                            .add_filter("EPUB books", &["epub"])
-                            .pick_file()
-                            .await;
-                        let Some(file) = selected else {
-                            return Err("No EPUB file selected".to_string());
-                        };
-                        book_core::import_local_file(&database, file.path())
-                            .await
-                            .map_err(|e| e.to_string())
+                        #[cfg(target_os = "android")]
+                        {
+                            let _ = database;
+                            Err("Importing EPUB files isn't available on Android yet".to_string())
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let selected = rfd::AsyncFileDialog::new()
+                                .add_filter("EPUB books", &["epub"])
+                                .pick_file()
+                                .await;
+                            let Some(file) = selected else {
+                                return Err("No EPUB file selected".to_string());
+                            };
+                            book_core::import_local_file(&database, file.path())
+                                .await
+                                .map_err(|e| e.to_string())
+                        }
                     },
                     Message::EpubImported,
                 )
@@ -521,7 +529,7 @@ impl MyApp {
                             13,
                             theme::TEXT_SLATE_50
                         ))
-                        .on_press(Message::ImportEpub)
+                        .on_press_maybe(super::EPUB_IMPORT.then_some(Message::ImportEpub))
                         .padding([10, 18])
                         .style(theme::secondary_button),
                     ]

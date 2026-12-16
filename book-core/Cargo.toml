@@ -7,7 +7,9 @@ edition = "2021"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", features = ["json", "blocking"] }
+# TLS is chosen per platform below: the OS's (native-tls) on desktop, rustls on Android,
+# where cross-compiling OpenSSL is a burden. The rest are reqwest's other defaults.
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "charset", "http2", "macos-system-configuration"] }
 epub = "2.1.5"
 #epub-builder = "0.8.2"
 zip = "6.0.0"
@@ -49,6 +51,9 @@ ego-tree = "0.11"
 # Offline translation (NLLB) through CTranslate2, built from source with cmake.
 ct2rs = { version = "0.11.3", optional = true, default-features = false, features = ["ruy", "sentencepiece"] }
 
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
+
 [features]
 default = ["vulkan", "local-tts"]
 local-ai = ["dep:llama-cpp-2"]
@@ -60,7 +65,10 @@ vulkan = ["local-ai", "llama-cpp-2/vulkan"]
 
 # Mobile app lifecycle
 [target.'cfg(target_os = "android")'.dependencies]
-android_logger = "0.12"
+android_logger = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+# rquickjs ships no pre-generated bindings for Android; generate them (needs libclang).
+rquickjs = { version = "0.11", features = ["bindgen"] }
 
 [[example]]
 name = "ai_smoke"
