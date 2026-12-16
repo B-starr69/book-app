@@ -92,7 +92,7 @@ The same iced interface runs on Android as a NativeActivity app (crate `book-and
 `vendor/iced_winit` holds the small patch iced needs there). CI builds an APK for arm64
 phones and x86_64 emulators, starts it on an emulator, and uploads it as
 `novel-reader-android`. To build it yourself (Android SDK with platform 35 and build-tools,
-NDK 27+, a JDK, and libclang):
+NDK 27+, a JDK 11+, and libclang):
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
@@ -101,7 +101,8 @@ ANDROID_HOME=~/Android/Sdk ANDROID_NDK_HOME=~/Android/Sdk/ndk/27.2.12479018 \
 adb install -r target/android/NovelReader.apk   # logs: adb logcat -s NovelReader
 ```
 
-Not there yet: importing EPUBs (no Android file picker), the on-device assistant and
-offline voices (only the cloud assistant and Edge TTS are built in), and staying open in the background:
-switching away closes the app, and it starts afresh when opened again. The APK is signed
-with a debug key, so uninstall a CI build before installing a newer one.
+EPUB import uses Android's document picker (`packaging/android/java`), copy and paste use
+the system clipboard, and the app keeps its state when you switch away and back (CI checks
+starting and resuming on an emulator; the rest is untested on devices so far). Not there yet:
+the on-device assistant and offline voices (only the cloud assistant and Edge TTS are built
+in). The APK is signed with a debug key, so uninstall a CI build before installing a newer one.

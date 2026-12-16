@@ -399,8 +399,15 @@ impl MyApp {
                     async move {
                         #[cfg(target_os = "android")]
                         {
-                            let _ = database;
-                            Err("Importing EPUB files isn't available on Android yet".to_string())
+                            // A copy in the app's cache; the import keeps its own.
+                            let Some(path) = crate::android::pick_epub().await? else {
+                                return Err("No EPUB file selected".to_string());
+                            };
+                            let imported = book_core::import_local_file(&database, &path)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = std::fs::remove_file(&path);
+                            imported
                         }
                         #[cfg(not(target_os = "android"))]
                         {
@@ -529,7 +536,7 @@ impl MyApp {
                             13,
                             theme::TEXT_SLATE_50
                         ))
-                        .on_press_maybe(super::EPUB_IMPORT.then_some(Message::ImportEpub))
+                        .on_press(Message::ImportEpub)
                         .padding([10, 18])
                         .style(theme::secondary_button),
                     ]

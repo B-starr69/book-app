@@ -17,3 +17,5 @@ iced_winit = "0.14"
 # The font system iced draws text with; system fonts are loaded into it at startup.
 iced_graphics = "0.14"
 log = "0.4"
+# The callback MainActivity.java calls with the document picker's answer.
+jni = "0.21"

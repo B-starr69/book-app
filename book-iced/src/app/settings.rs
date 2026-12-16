@@ -395,7 +395,7 @@ impl MyApp {
                 13,
                 theme::TEXT_SLATE_50,
             ))
-            .on_press_maybe(super::EPUB_IMPORT.then_some(Message::ImportEpub))
+            .on_press(Message::ImportEpub)
             .padding([12, 18])
             .style(theme::primary_button),
             is_mobile,

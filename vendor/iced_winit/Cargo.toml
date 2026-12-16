@@ -144,3 +144,10 @@ broken_intra_doc_links = "forbid"
 version = "0.30"
 features = ["rwh_06", "android-native-activity"]
 default-features = false
+
+# Local patch (book-app): the clipboard through Android's ClipboardManager.
+[target.'cfg(target_os = "android")'.dependencies.jni]
+version = "0.21"
+
+[target.'cfg(target_os = "android")'.dependencies.ndk-context]
+version = "0.1"

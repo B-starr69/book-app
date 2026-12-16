@@ -29,8 +29,8 @@ pub use runtime::futures;
 pub use winit;
 
 // Local patch (book-app): Android support. winit can only build its event loop
-// there with the activity that `android_main` receives, and the window has no
-// surface until the activity resumes.
+// there with the activity that `android_main` receives; the window has no
+// surface until the activity resumes, and loses it while in the background.
 #[cfg(target_os = "android")]
 static ANDROID_APP: std::sync::OnceLock<
     winit::platform::android::activity::AndroidApp,
@@ -43,6 +43,9 @@ pub fn set_android_app(app: winit::platform::android::activity::AndroidApp) {
 }
 
 pub mod clipboard;
+// Local patch (book-app): copy and paste through Android's ClipboardManager.
+#[cfg(target_os = "android")]
+mod android_clipboard;
 pub mod conversion;
 
 mod error;
@@ -225,24 +228,31 @@ where
             }
 
             // Local patch (book-app): the surface exists now, so the queued
-            // events (the first one opens the window) can run.
+            // events (the first one opens the window) can run. Later resumes
+            // (back from the background) rebuild the surfaces.
             #[cfg(target_os = "android")]
-            if let Some(pending) = self.pending.take() {
-                for event in pending {
-                    self.process_event(event_loop, event);
+            match self.pending.take() {
+                Some(pending) => {
+                    for event in pending {
+                        self.process_event(event_loop, event);
+                    }
                 }
+                None => self.process_event(
+                    event_loop,
+                    Event::EventLoopAwakened(winit::event::Event::Resumed),
+                ),
             }
         }
 
         // Local patch (book-app): Android destroys the window's surface when
-        // the app goes to the background, and iced can't rebuild a surface for
-        // an open window. Quit instead of drawing to a dead surface; Android
-        // starts the app afresh when it is opened again.
+        // the app goes to the background (another app, or a screen of ours
+        // like the document picker). Stop drawing until it resumes.
         #[cfg(target_os = "android")]
         fn suspended(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
-            log::info!("Suspended: exiting, since the surface is gone");
-            self.process_event(event_loop, Event::Exit);
-            std::process::exit(0);
+            self.process_event(
+                event_loop,
+                Event::EventLoopAwakened(winit::event::Event::Suspended),
+            );
         }
 
         fn new_events(
@@ -621,6 +631,10 @@ async fn run_instance<P>(
 
     log::info!("System theme: {system_theme:?}");
 
+    // Local patch (book-app): whether Android has taken the surfaces away.
+    #[cfg(target_os = "android")]
+    let mut suspended = false;
+
     'next_event: loop {
         // Empty the queue if possible
         let event = if let Ok(event) = event_receiver.try_next() {
@@ -784,6 +798,33 @@ async fn run_instance<P>(
                             window.raw.request_redraw();
                         }
                     }
+                    // Local patch (book-app): Android lifecycle. The old
+                    // surfaces point at a destroyed native window; build new
+                    // ones for the window Android hands back.
+                    #[cfg(target_os = "android")]
+                    event::Event::Suspended => {
+                        log::info!("Suspended: pausing drawing");
+                        suspended = true;
+                    }
+                    #[cfg(target_os = "android")]
+                    event::Event::Resumed => {
+                        if suspended {
+                            log::info!("Resumed: rebuilding surfaces");
+                            suspended = false;
+
+                            if let Some(compositor) = compositor.as_mut() {
+                                for (_id, window) in window_manager.iter_mut() {
+                                    let size = window.state.physical_size();
+                                    window.surface = compositor.create_surface(
+                                        window.raw.clone(),
+                                        size.width,
+                                        size.height,
+                                    );
+                                    window.raw.request_redraw();
+                                }
+                            }
+                        }
+                    }
                     event::Event::NewEvents(
                         event::StartCause::ResumeTimeReached { .. },
                     ) => {
@@ -832,6 +873,11 @@ async fn run_instance<P>(
                         event: event::WindowEvent::RedrawRequested,
                         ..
                     } => {
+                        #[cfg(target_os = "android")]
+                        if suspended {
+                            continue;
+                        }
+
                         let Some(mut current_compositor) = compositor.as_mut()
                         else {
                             continue;

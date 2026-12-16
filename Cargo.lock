@@ -737,6 +737,7 @@ dependencies = [
  "book-iced",
  "iced_graphics",
  "iced_winit",
+ "jni 0.21.1",
  "log",
 ]
 
@@ -790,6 +791,8 @@ dependencies = [
  "fontdb",
  "hound",
  "iced",
+ "jni 0.21.1",
+ "ndk-context",
  "regex",
  "rfd",
  "rodio",
@@ -3051,8 +3054,10 @@ version = "0.14.0"
 dependencies = [
  "iced_debug",
  "iced_program",
+ "jni 0.21.1",
  "log",
  "mundy",
+ "ndk-context",
  "rustc-hash 2.1.2",
  "thiserror 2.0.18",
  "tracing",

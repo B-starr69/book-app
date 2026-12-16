@@ -52,6 +52,12 @@ impl Clipboard {
 
     /// Reads the current content of the [`Clipboard`] as text.
     pub fn read(&self, kind: Kind) -> Option<String> {
+        // Local patch (book-app): window_clipboard's Android backend is a stub.
+        #[cfg(target_os = "android")]
+        if matches!(kind, Kind::Standard) {
+            return crate::android_clipboard::read();
+        }
+
         match &self.state {
             State::Connected { clipboard, .. } => match kind {
                 Kind::Standard => clipboard.read().ok(),
@@ -63,6 +69,13 @@ impl Clipboard {
 
     /// Writes the given text contents to the [`Clipboard`].
     pub fn write(&mut self, kind: Kind, contents: String) {
+        // Local patch (book-app): window_clipboard's Android backend is a stub.
+        #[cfg(target_os = "android")]
+        if matches!(kind, Kind::Standard) {
+            crate::android_clipboard::write(&contents);
+            return;
+        }
+
         match &mut self.state {
             State::Connected { clipboard, .. } => {
                 let result = match kind {

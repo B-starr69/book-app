@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds an Android APK of Novel Reader: crate book-android, run by
-# NativeActivity. Needs the Android SDK (platform 35, build-tools 35), NDK 27+,
-# libclang (for bindgen), a JDK (keytool) and the Rust targets
+# NativeActivity (packaging/android/java). Needs the Android SDK (platform 35, build-tools 35), NDK 27+,
+# libclang (for bindgen), a JDK 11+ (javac, keytool) and the Rust targets
 # (`rustup target add aarch64-linux-android x86_64-linux-android`).
 #
 #   ANDROID_HOME=~/Android/Sdk ANDROID_NDK_HOME=~/Android/Sdk/ndk/27.2.12479018 \
@@ -46,8 +46,9 @@ for abi in $abis; do
     export "CC_${triple//-/_}=$clang"
     export "CXX_${triple//-/_}=${clang}++"
     export "AR_${triple//-/_}=$toolchain/bin/llvm-ar"
-    # rquickjs generates its bindings with bindgen (libclang) against the NDK's headers.
-    export "BINDGEN_EXTRA_CLANG_ARGS_${triple//-/_}=--sysroot=$toolchain/sysroot"
+    # rquickjs generates its bindings with bindgen (libclang) against the NDK's
+    # headers. NDK 30+ rejects a target without an API level, which bindgen passes.
+    export "BINDGEN_EXTRA_CLANG_ARGS_${triple//-/_}=--sysroot=$toolchain/sysroot --target=${triple}${min_api}"
     # 16 KB pages: required for new apps on Android 15+ devices.
     export "CARGO_TARGET_${var}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
 
@@ -69,7 +70,13 @@ cp "$root/book-iced/assets/icon.png" "$stage/res/mipmap-xxxhdpi/ic_launcher.png"
     --manifest "$here/AndroidManifest.xml" "$stage/res.zip" \
     --min-sdk-version "$min_api" --target-sdk-version "$api" \
     --version-code "${VERSION_CODE:-1}" --version-name "${VERSION_NAME:-0.1.0}"
-(cd "$stage" && zip -qr unsigned.apk lib)
+# MainActivity: NativeActivity plus the document picker (Java 11 → DEX).
+mkdir -p "$stage/classes"
+javac --release 11 -nowarn -classpath "$android_jar" -d "$stage/classes" \
+    "$here"/java/io/github/bookapp/novelreader/*.java
+"$bt/d8" --release --min-api "$min_api" --lib "$android_jar" --output "$stage" \
+    $(find "$stage/classes" -name '*.class')
+(cd "$stage" && zip -qr unsigned.apk lib classes.dex)
 "$bt/zipalign" -f -P 16 4 "$stage/unsigned.apk" "$stage/aligned.apk"
 
 keystore=${ANDROID_KEYSTORE:-$HOME/.android/debug.keystore}

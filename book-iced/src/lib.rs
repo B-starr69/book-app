@@ -1,6 +1,8 @@
 //! Novel Reader's iced interface. The desktop binary (`main.rs`) and the Android
 //! library (`book-android`) both start it through [`run`].
 
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod app;
 pub mod book_render;
 pub mod helpers;

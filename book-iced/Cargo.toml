@@ -21,9 +21,14 @@ regex = "1.10"
 # Same version iced uses: finds which serif and monospace fonts are installed.
 fontdb = "0.23"
 
-# Native file dialogs. None on Android, where "Import EPUB" is turned off for now.
+# Native file dialogs. Android has none; it uses the system document picker instead.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.15"
+
+# Android's document picker, opened over JNI (see src/android.rs).
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
 
 [features]
 default = ["vulkan", "local-tts"]
