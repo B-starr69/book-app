@@ -85,6 +85,21 @@ for abi in $abis; do
         done
     done
     ls -la "$lib"
+
+    # What Android's loader will check: every symbol these libraries import is
+    # defined by one of them or by Android itself (at the minimum API level).
+    # A miss means the app dies at launch ("cannot locate symbol ...").
+    nm="$toolchain/bin/llvm-nm"
+    system="$toolchain/sysroot/usr/lib/$triple/$min_api"
+    { "$nm" -D --defined-only --format=just-symbols "$lib"/*.so "$system"/*.so 2>/dev/null || true; } \
+        | sed 's/@.*//' | LC_ALL=C sort -u > "$stage/defined-$abi.txt"
+    "$nm" -D --undefined-only "$lib"/*.so | awk '$1 == "U" { print $2 }' | sed 's/@.*//' \
+        | LC_ALL=C sort -u | LC_ALL=C comm -23 - "$stage/defined-$abi.txt" > "$stage/missing-$abi.txt"
+    if [ -s "$stage/missing-$abi.txt" ]; then
+        echo "error: $abi libraries need symbols nothing provides:" >&2
+        head -20 "$stage/missing-$abi.txt" >&2
+        exit 1
+    fi
 done
 
 cp "$root/book-iced/assets/icon.png" "$stage/res/mipmap-xxxhdpi/ic_launcher.png"
