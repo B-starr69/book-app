@@ -19,3 +19,10 @@ iced_graphics = "0.14"
 log = "0.4"
 # The callback MainActivity.java calls with the document picker's answer.
 jni = "0.21"
+
+[features]
+default = ["local-ai", "local-tts"]
+# The on-device assistant: llama.cpp on the CPU (built with the NDK's CMake toolchain).
+local-ai = ["book-iced/local-ai"]
+# Offline voices: sherpa-onnx's prebuilt Android libraries, shipped in the APK.
+local-tts = ["book-iced/local-tts"]

@@ -151,7 +151,8 @@ jobs:
         run: cargo test --release --locked --workspace --no-default-features --features ${{ matrix.features }}
 
   # Proof of concept: the same iced interface as an Android app (crate
-  # book-android; see packaging/android). Cloud assistant only, no offline voices.
+  # book-android; see packaging/android), with the on-device assistant (CPU)
+  # and offline voices.
   android:
     name: Android (arm64 + x86_64)
     runs-on: ubuntu-latest
@@ -171,6 +172,10 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+
+      # Same cache problem as the desktop builds (see "Rerun the sherpa-onnx build script").
+      - name: Rerun the sherpa-onnx build script
+        run: rm -rf target/sherpa-onnx-prebuilt target/*/release/build/sherpa-onnx-sys target/*/release/build/sherpa-onnx-sys-* target/*/release/.fingerprint/sherpa-onnx-sys-*
 
       # Signed with a debug key made on the runner, so installing a newer build
       # over an older one means uninstalling the older one first.

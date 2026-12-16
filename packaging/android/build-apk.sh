@@ -52,16 +52,39 @@ for abi in $abis; do
     # 16 KB pages: required for new apps on Android 15+ devices.
     export "CARGO_TARGET_${var}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
 
+    # llama.cpp builds with CMake through the NDK's toolchain file.
+    export ANDROID_NDK="$ANDROID_NDK_HOME" ANDROID_API_LEVEL="$min_api"
+
     cargo build --release --target "$triple" -p book-android "$@"
 
     lib="$stage/lib/$abi"
     mkdir -p "$lib"
     cp "target/$triple/release/libbook_android.so" "$lib/"
     "$toolchain/bin/llvm-strip" --strip-debug "$lib/libbook_android.so"
-    # C++ dependencies may link the NDK's shared C++ runtime; ship it if so.
-    if "$toolchain/bin/llvm-readelf" -d "$lib/libbook_android.so" | grep -q 'libc++_shared.so'; then
-        cp "$toolchain/sysroot/usr/lib/$triple/libc++_shared.so" "$lib/"
-    fi
+
+    # Ship the shared libraries it loads, and theirs: sherpa-onnx and onnxruntime,
+    # which the build copies beside it, and the NDK's C++ runtime (llama.cpp).
+    queue=(libbook_android.so)
+    while [ ${#queue[@]} -gt 0 ]; do
+        current=${queue[0]}
+        queue=("${queue[@]:1}")
+        needed=$("$toolchain/bin/llvm-readelf" -d "$lib/$current" | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p')
+        for dep in $needed; do
+            [ -f "$lib/$dep" ] && continue
+            if [ -f "target/$triple/release/$dep" ]; then
+                cp "target/$triple/release/$dep" "$lib/"
+            elif [ -f "$toolchain/sysroot/usr/lib/$triple/$dep" ]; then
+                cp "$toolchain/sysroot/usr/lib/$triple/$dep" "$lib/"
+            elif [ -f "$toolchain/sysroot/usr/lib/$triple/$min_api/$dep" ]; then
+                continue # provided by Android (libc, liblog, libandroid...)
+            else
+                echo "error: $current needs $dep, which is neither built nor part of Android" >&2
+                exit 1
+            fi
+            queue+=("$dep")
+        done
+    done
+    ls -la "$lib"
 done
 
 cp "$root/book-iced/assets/icon.png" "$stage/res/mipmap-xxxhdpi/ic_launcher.png"

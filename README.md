@@ -102,7 +102,9 @@ adb install -r target/android/NovelReader.apk   # logs: adb logcat -s NovelReade
 ```
 
 EPUB import uses Android's document picker (`packaging/android/java`), copy and paste use
-the system clipboard, and the app keeps its state when you switch away and back (CI checks
-starting and resuming on an emulator; the rest is untested on devices so far). Not there yet:
-the on-device assistant and offline voices (only the cloud assistant and Edge TTS are built
-in). The APK is signed with a debug key, so uninstall a CI build before installing a newer one.
+the system clipboard, the on-device assistant runs llama.cpp on the phone's CPU, and offline
+voices use sherpa-onnx's Android libraries, shipped in the APK. The app keeps its state when
+you switch away and back. CI checks starting and resuming on an emulator; the rest is
+untested on devices so far. Pick a small assistant model on phones: it has to fit in RAM.
+Build without the heavy parts with `packaging/android/build-apk.sh --no-default-features`.
+The APK is signed with a debug key, so uninstall a CI build before installing a newer one.

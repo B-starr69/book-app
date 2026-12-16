@@ -1,4 +1,4 @@
-//! Settings → Downloads & storage: every model on this computer (reading
+//! Settings → Downloads & storage: every model on this device (reading
 //! assistant, translation, voices) in one place, to download or delete, plus
 //! cleanup of downloads that never finished.
 
@@ -166,7 +166,7 @@ impl MyApp {
 
         let mut content = column![
             header,
-            muted("Models stored on this computer. Everything here runs offline.".into()),
+            muted("Models stored on this device. Everything here runs offline.".into()),
             space_y(4.0),
             section("Reading assistant"),
         ]

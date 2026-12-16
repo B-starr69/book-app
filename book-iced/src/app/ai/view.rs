@@ -169,7 +169,7 @@ impl MyApp {
             return Some(
                 column![
                     muted(format!(
-                        "The assistant runs entirely on this computer. It needs a one-time \
+                        "The assistant runs entirely on this device. It needs a one-time \
                          download of {model}. You can pick a different model in Settings."
                     )),
                     space_y(8.0),
@@ -774,7 +774,7 @@ impl MyApp {
                 muted("This build has no on-device assistant.".into()),
                 muted(
                     "Choose Cloud above, or build the app with the `local-ai` feature \
-                     to run a model on this computer."
+                     to run a model on this device."
                         .into()
                 ),
             ]
@@ -818,26 +818,28 @@ impl MyApp {
             .on_toggle_maybe(gpu_supported.then_some(|on| Message::Ai(AiMessage::SetGpu(on))));
         let gpu_note = if gpu_supported {
             "Picks the fastest mode for your GPU and falls back to CPU if it can't be used."
+        } else if cfg!(target_os = "android") {
+            "Runs on the phone's CPU; smaller models answer faster."
+        } else if cfg!(target_os = "macos") {
+            "This build is CPU-only."
         } else {
-            if cfg!(target_os = "macos") {
-                "This build is CPU-only."
-            } else {
-                "This build is CPU-only. Build with `--features vulkan` to enable GPU."
-            }
+            "This build is CPU-only. Build with `--features vulkan` to enable GPU."
         };
 
-        column![
-            muted("Runs entirely on this computer; nothing leaves it.".into()),
+        let mut settings = column![
+            muted("Runs entirely on this device; nothing leaves it.".into()),
             label("MODEL"),
             picker,
             muted(model.description.into()),
             status,
             space_y(8.0),
-            gpu_toggle,
-            muted(gpu_note.into()),
         ]
-        .spacing(6)
-        .into()
+        .spacing(6);
+        // Phones have no GPU option to offer, so only the note.
+        if gpu_supported || !cfg!(target_os = "android") {
+            settings = settings.push(gpu_toggle);
+        }
+        settings.push(muted(gpu_note.into())).into()
     }
 }
 
